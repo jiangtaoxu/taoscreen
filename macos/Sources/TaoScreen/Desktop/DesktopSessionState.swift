@@ -85,7 +85,7 @@ enum DesktopSignalFailure: Equatable {
     static func classify(_ error: Error, httpStatus: Int?, closeCode: Int?) -> Self {
         let code = (error as? CloudAPIError)?.code
         let httpStatus = httpStatus ?? (error as? CloudHTTPError)?.statusCode
-        if closeCode == 4001 || httpStatus == 401 || httpStatus == 403 ||
+        if error is CloudCredentialStorageError || closeCode == 4001 || httpStatus == 401 || httpStatus == 403 ||
             code == "unauthorized" || code == "refresh_replayed" || code == "session_revoked" { return .authentication }
         if httpStatus == 409 || code == "already_connected" { return .occupied }
         if httpStatus == 404 { return .endpointUnavailable }

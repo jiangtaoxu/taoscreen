@@ -23,6 +23,63 @@ struct DesktopRemoteSecurityTests {
         #expect(query[kSecAttrService as String] as? String == "org.taoscreen.development.remote-login.verified")
         #expect(query[kSecAttrAccount as String] as? String == scope.key)
         #expect(query[kSecAttrService as String] as? String != DesktopRuntime.keychainService("sync"))
+        let trusted = DesktopRemotePasswordScope(trustedPeerKey: Data([1, 2, 3]))
+        #expect(trusted != scope && trusted != DesktopRemotePasswordScope(trustedPeerKey: Data([1, 2, 4])))
+    }
+
+    @Test(.enabled(if: DesktopLocalSession.current.canHost))
+    @MainActor func onlyAuthenticatedTrustedDirectSessionsCanReuseSavedPasswords() throws {
+        let memory = PasswordMemory()
+        let center = DesktopCenter(passwordStore: memory.store, isDirect: true)
+        defer { center.shutdown() }
+        let key = Data([1, 2, 3]), otherKey = Data([1, 2, 4])
+        let scope = DesktopRemotePasswordScope(trustedPeerKey: key)
+        try memory.store.save(scope, "Fixture-only-for-trusted-key")
+
+        for (trusted, peerKey, expected) in [(true, key, scope), (true, otherKey, DesktopRemotePasswordScope(trustedPeerKey: otherKey)),
+                                               (true, nil, nil), (false, key, nil)] {
+            let id = UUID()
+            let peer = DesktopPeer(id: UUID(), name: "Mac")
+            try #require(center.openDirectConnection(id: id, peer: peer, incoming: false, showWindow: false,
+                                                     trusted: trusted, trustedPeerKey: peerKey, send: { _ in }, finish: {}))
+            let viewer = try #require(center.viewer(for: peer.id))
+            #expect(viewer.remotePasswordScope == expected)
+            #expect(viewer.hasSavedRemotePassword == (expected == scope))
+            center.directConnectionClosed(id: id, reason: nil)
+        }
+        #expect(memory.reads == 0)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["TAOSCREEN_LOCKED_KEYCHAIN_TEST"] == "1"))
+    func lockedFileKeychainReturnsWithoutPrompting() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("taoscreen-\(UUID()).keychain").path
+        let password = "fixture-only-\(UUID())"
+        var created: SecKeychain?
+        let status = password.utf8CString.withUnsafeBufferPointer { bytes in
+            SecKeychainCreate(path, UInt32(bytes.count - 1), bytes.baseAddress, false, nil, &created)
+        }
+        try #require(status == errSecSuccess)
+        let keychain = try #require(created)
+        defer { _ = SecKeychainDelete(keychain) }
+
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                     kSecAttrService as String: "taoscreen-test", kSecAttrAccount as String: "fixture",
+                                     kSecMatchSearchList as String: [keychain], kSecReturnData as String: true]
+        let attributes: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecUseKeychain as String: keychain,
+                                         kSecAttrService as String: "taoscreen-test", kSecAttrAccount as String: "fixture",
+                                         kSecValueData as String: Data("fixture".utf8)]
+        try #require(DesktopFileKeychain.perform(interactive: false) { SecItemAdd(attributes as CFDictionary, nil) } == errSecSuccess)
+        var item: CFTypeRef?
+        try #require(DesktopFileKeychain.perform(interactive: false) { SecItemCopyMatching(query as CFDictionary, &item) } == errSecSuccess)
+        try #require(SecKeychainLock(keychain) == errSecSuccess)
+        var keychainStatus: SecKeychainStatus = 0
+        try #require(SecKeychainGetStatus(keychain, &keychainStatus) == errSecSuccess)
+        try #require(keychainStatus & SecKeychainStatus(kSecUnlockStateStatus) == 0)
+
+        item = nil
+        let read = DesktopFileKeychain.perform(interactive: false) { SecItemCopyMatching(query as CFDictionary, &item) }
+        #expect([errSecInteractionNotAllowed, errSecAuthFailed].contains(read), "钥匙串状态 \(read)")
+        #expect(item == nil)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["TAOSCREEN_KEYCHAIN_FIXTURE_TEST"] == "1"))

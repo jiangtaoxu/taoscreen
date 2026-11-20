@@ -41,7 +41,7 @@ struct DesktopAccountTests {
     func nativeClientAuthenticatesRefreshesAndLogsOutAgainstStandaloneServer() async throws {
         let endpoint = try #require(ProcessInfo.processInfo.environment["TAOSCREEN_LIVE_TEST_URL"])
         let server = try CloudCoding.serverURL(endpoint)
-        let client = DesktopAPI(server: server, persist: { _ in })
+        let client = DesktopAPI(server: server, persist: { _, _ in })
         try await client.verifyService()
         let methods = try await client.loginMethods()
         #expect(methods.passwordLogin == true)
@@ -61,7 +61,7 @@ struct DesktopAccountTests {
         let metadata = try await client.get("/v1/me", as: Metadata.self)
         #expect(metadata.service == "taoscreen")
         credentials.accessExpiresAt = .distantPast
-        let refreshing = DesktopAPI(server: server, credentials: credentials, persist: { _ in })
+        let refreshing = DesktopAPI(server: server, credentials: credentials, persist: { _, _ in })
         async let first = refreshing.desktopPeers()
         async let second = refreshing.desktopConfiguration()
         async let portsPeers = refreshing.portsPeers()

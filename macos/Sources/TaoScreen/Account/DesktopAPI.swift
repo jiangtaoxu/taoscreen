@@ -1,12 +1,17 @@
 import Foundation
 import Security
 
+struct CloudCredentialStorageError: LocalizedError {
+    let status: OSStatus
+    var errorDescription: String? { L10n.text("无法在后台保存登录凭据（\(status)）。请在「账号连接」中重新登录。") }
+}
+
 /// TaoScreen 会话独立于 GitHub/Codex，钥匙串写入失败不转存文件。
 enum CloudKeychain {
     private static func query(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: DesktopRuntime.keychainService("sync"),
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false,
         ]
     }
     static func read(_ account: String) throws -> CloudCredentials? {
@@ -14,25 +19,28 @@ enum CloudKeychain {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
+        let status = DesktopFileKeychain.perform(interactive: false) { SecItemCopyMatching(q as CFDictionary, &item) }
+        if status == errSecItemNotFound || status == errSecInteractionNotAllowed || status == errSecAuthFailed { return nil }
         guard status == errSecSuccess, let data = item as? Data else { throw CloudError(L10n.text("读取登录凭据失败（\(status)）。")) }
         return try JSONDecoder().decode(CloudCredentials.self, from: data)
     }
-    static func save(_ credentials: CloudCredentials) throws {
+    static func save(_ credentials: CloudCredentials, interactive: Bool) throws {
         let data = try CloudCoding.encode(credentials)
         let q = query(credentials.account.id)
-        var status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
+        let status = DesktopFileKeychain.perform(interactive: interactive) {
+            let updated = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            guard updated == errSecItemNotFound else { return updated }
             var add = q
             add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            status = SecItemAdd(add as CFDictionary, nil)
+            return SecItemAdd(add as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw CloudError(L10n.text("保存登录凭据失败（\(status)）。")) }
+        guard status == errSecSuccess else {
+            if !interactive { throw CloudCredentialStorageError(status: status) }
+            throw CloudError(L10n.text("保存登录凭据失败（\(status)）。"))
+        }
     }
     static func delete(_ account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
+        let status = DesktopFileKeychain.perform(interactive: true) { SecItemDelete(query(account) as CFDictionary) }
         guard status == errSecSuccess || status == errSecItemNotFound else { throw CloudError(L10n.text("删除登录凭据失败（\(status)）。")) }
     }
 }
@@ -49,11 +57,11 @@ actor DesktopAPI {
     private let session: URLSession
     private var credentials: CloudCredentials?
     private var refreshing: Task<CloudCredentials, Error>?
-    private let persist: @Sendable (CloudCredentials) throws -> Void
+    private let persist: @Sendable (CloudCredentials, Bool) throws -> Void
 
     init(
         server: URL, credentials: CloudCredentials? = nil,
-        persist: @escaping @Sendable (CloudCredentials) throws -> Void = { try CloudKeychain.save($0) },
+        persist: @escaping @Sendable (CloudCredentials, Bool) throws -> Void = { try CloudKeychain.save($0, interactive: $1) },
         configuration: URLSessionConfiguration = .ephemeral
     ) {
         self.server = server
@@ -108,7 +116,7 @@ actor DesktopAPI {
     }
 
     func acceptCredentials(_ value: CloudCredentials) throws {
-        try persist(value)
+        try persist(value, true)
         credentials = value
     }
 
@@ -154,7 +162,7 @@ actor DesktopAPI {
             updated.accessToken = try result.string("access_token")
             updated.refreshToken = try result.string("refresh_token")
             updated.accessExpiresAt = try result.date("access_expires_at")
-            try self.persist(updated)
+            try self.persist(updated, false)
             return updated
         }
         refreshing = task

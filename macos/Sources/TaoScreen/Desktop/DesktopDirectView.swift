@@ -419,7 +419,7 @@ private struct DesktopDirectContent: View {
                         Spacer()
                         if let address = device.address,
                            DesktopDirectEndpoint.parse(address, defaultPort: DesktopTailscaleAddress.port) != nil {
-                            Button(L10n.text("无人值守连接")) {
+                            Button(L10n.text("一键免密")) {
                                 service.connectTrusted(device.publicKey, address: address)
                             }.disabled(service.busy)
                         } else {
@@ -789,7 +789,7 @@ private struct DesktopTrustedDeviceRow: View {
                 if device.canConnect {
                     HStack {
                         TextField(L10n.text("此设备的 Tailscale IP 或 MagicDNS 名称"), text: $address).textFieldStyle(.roundedBorder)
-                        Button(L10n.text("无人值守连接")) { service.connectTrusted(device.publicKey, address: address) }
+                        Button(L10n.text("一键免密")) { service.connectTrusted(device.publicKey, address: address) }
                             .disabled(service.busy || DesktopDirectEndpoint.parse(address, defaultPort: DesktopTailscaleAddress.port) == nil)
                     }
                 }

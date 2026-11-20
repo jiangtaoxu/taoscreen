@@ -4,9 +4,15 @@ import LocalAuthentication
 import Security
 
 struct DesktopRemotePasswordScope: Equatable {
-    let accountID: String
-    let peerID: UUID
-    var key: String { CloudCoding.sha(Data((accountID + "\n" + peerID.uuidString.lowercased()).utf8)) }
+    let key: String
+
+    init(accountID: String, peerID: UUID) {
+        key = CloudCoding.sha(Data((accountID + "\n" + peerID.uuidString.lowercased()).utf8))
+    }
+
+    init(trustedPeerKey: Data) {
+        key = CloudCoding.sha(Data("taoscreen-trusted-remote-password\n".utf8) + trustedPeerKey)
+    }
 }
 
 struct DesktopRemotePasswordStore {
@@ -67,7 +73,9 @@ enum DesktopRemotePasswordKeychain {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecUseAuthenticationContext as String] = context
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = DesktopFileKeychain.perform(interactive: !context.interactionNotAllowed) {
+            SecItemCopyMatching(query as CFDictionary, &item)
+        }
         if status == errSecItemNotFound { return nil }
         if status == errSecUserCanceled { throw CancellationError() }
         guard status == errSecSuccess, let stored = item as? Data else { throw failure(status, action: L10n.text("读取")) }
@@ -101,7 +109,7 @@ enum DesktopRemotePasswordKeychain {
         query[kSecUseAuthenticationContext as String] = context
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        let status = DesktopFileKeychain.perform(interactive: false) { SecItemCopyMatching(query as CFDictionary, nil) }
         if status == errSecItemNotFound { return false }
         guard status == errSecSuccess || status == errSecInteractionNotAllowed else {
             throw failure(status, action: L10n.text("检查"))
@@ -130,9 +138,10 @@ enum DesktopRemotePasswordKeychain {
             stored = plain
         }
         attributes[kSecValueData as String] = stored
-        var status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: stored] as CFDictionary)
+        let status = DesktopFileKeychain.perform(interactive: true) {
+            let added = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+            guard added == errSecDuplicateItem else { return added }
+            return SecItemUpdate(query as CFDictionary, [kSecValueData as String: stored] as CFDictionary)
         }
         guard status == errSecSuccess else { throw failure(status, action: L10n.text("保存")) }
         try remove(item(scope, service: legacyService))
@@ -144,7 +153,7 @@ enum DesktopRemotePasswordKeychain {
     }
 
     private static func remove(_ query: [String: Any]) throws {
-        let status = SecItemDelete(query as CFDictionary)
+        let status = DesktopFileKeychain.perform(interactive: true) { SecItemDelete(query as CFDictionary) }
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status, action: L10n.text("删除")) }
     }
 
@@ -245,7 +254,7 @@ struct DesktopRemoteSecurityViewer {
         lockRequest = message; lockTimedOut = false; lockFailure = nil; retryLock = enabled
         return message
     }
-    mutating func receive(_ message: DesktopRemoteSecurityMessage) -> DesktopRemoteSecurityMessage? {
+    mutating func receive(_ message: DesktopRemoteSecurityMessage, configureLock: Bool = true) -> DesktopRemoteSecurityMessage? {
         guard message.isValid else { return nil }
         if message.action == .status {
             if let id = message.requestID {
@@ -258,7 +267,7 @@ struct DesktopRemoteSecurityViewer {
                 supported = true; confirmedLock = message.lockOnDisconnect
                 if !receivedInitialStatus {
                     receivedInitialStatus = true
-                    if preference != (message.lockOnDisconnect == true) { return configure(preference) }
+                    if configureLock, preference != (message.lockOnDisconnect == true) { return configure(preference) }
                 }
             }
         } else if message.action == .unlockResult, message.requestID == unlockRequest {

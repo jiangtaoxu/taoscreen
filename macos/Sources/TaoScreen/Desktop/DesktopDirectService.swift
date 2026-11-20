@@ -173,6 +173,7 @@ final class DesktopDirectService: ObservableObject {
     }()
     static let serviceType = "_taoscreen._tcp"
     private static let autoReceiveKey = "taoscreen.direct.autoReceive"
+    private static let unattendedEnabledKey = "taoscreen.direct.unattended"
     private static let recentPeersKey = "taoscreen.direct.recentPeers"
     private static let unattendedPasswordSettingsKey = "taoscreen.direct.unattendedPassword"
     private static let unattendedPasswordVerifierAccount = "unattended-password-verifier"
@@ -788,14 +789,21 @@ final class DesktopDirectService: ObservableObject {
                       pairingKey: Data? = nil, address: String? = nil, unattendedKey: Data? = nil,
                       unattended: Bool = false, isFixedPasswordSession: Bool = false,
                       authorizedGrant: (() -> DesktopTrustedGrant?)? = nil) -> Bool {
-        let remember: (() -> Bool)? = incoming ? pairingKey.map { key in
-            { [weak self] in self?.remember(key, name: peer.name, incoming: true, address: nil) == true }
+        let remember: ((DesktopTrustedGrant?) -> Bool)? = incoming ? pairingKey.map { key in
+            { [weak self] grant in
+                guard let self, self.remember(key, name: peer.name, incoming: true, address: nil, grant: grant) else { return false }
+                if grant != nil {
+                    if self.defaults?.object(forKey: Self.unattendedEnabledKey) == nil { self.setUnattended(true) }
+                    else { self.refreshTrustedHosting() }
+                }
+                return true
+            }
         } : nil
         let authorization: (() -> DesktopTrustedGrant?)? = incoming && unattended ? (authorizedGrant ?? unattendedKey.map { key in
             { [weak self] in self?.grant(for: key) }
         }) : nil
         let opened = center.openDirectConnection(id: id, peer: peer, incoming: incoming, showWindow: showWindow,
-            trusted: unattended, remember: remember, authorizedGrant: authorization,
+            trusted: unattended, remember: remember, trustedPeerKey: unattendedKey, authorizedGrant: authorization,
             send: { [weak socket] signal in
                 do { try socket?.send(signal) }
                 catch { Task { @MainActor [weak socket] in socket?.cancel(error.localizedDescription) } }
@@ -854,7 +862,7 @@ final class DesktopDirectService: ObservableObject {
                 unattendedPasswordVerifier = nil
                 hasUnattendedPassword = false
             }
-            unattendedEnabled = defaults?.bool(forKey: "taoscreen.direct.unattended") == true
+            unattendedEnabled = defaults?.bool(forKey: Self.unattendedEnabledKey) == true
             refreshTrustedHosting()
             refreshUnattendedPasswordHosting()
         } catch {
@@ -865,7 +873,7 @@ final class DesktopDirectService: ObservableObject {
 
     func setUnattended(_ enabled: Bool) {
         unattendedEnabled = enabled
-        defaults?.set(enabled, forKey: "taoscreen.direct.unattended")
+        defaults?.set(enabled, forKey: Self.unattendedEnabledKey)
         if !enabled, trustedSessionIncoming { center.disconnect(L10n.text("本机已关闭免登录无人值守。")) }
         refreshTrustedHosting()
     }
@@ -942,6 +950,7 @@ final class DesktopDirectService: ObservableObject {
         if let data = try store.read("key") {
             key = try P256.Signing.PrivateKey(rawRepresentation: data)
         } else {
+            guard trustedDevices.isEmpty else { throw CloudError(L10n.text("本机可信设备私钥已丢失，请移除原配对后重新授权。")) }
             key = P256.Signing.PrivateKey()
             try store.write("key", key.rawRepresentation)
         }
@@ -965,13 +974,16 @@ final class DesktopDirectService: ObservableObject {
         } catch { message = error.localizedDescription; return false }
     }
 
-    private func remember(_ key: Data, name: String, incoming: Bool, address: String?) -> Bool {
+    private func remember(_ key: Data, name: String, incoming: Bool, address: String?, grant: DesktopTrustedGrant? = nil) -> Bool {
         guard key != deviceKey?.publicKey.x963Representation else { return false }
         var devices = trustedDevices
         let index = devices.firstIndex(where: { $0.publicKey == key }) ?? devices.endIndex
         if index == devices.endIndex { devices.append(.init(publicKey: key, name: name)) }
         devices[index].name = name
-        if incoming { devices[index].canRequest = true }
+        if incoming {
+            devices[index].canRequest = true
+            if let grant { devices[index].grant = grant }
+        }
         else {
             devices[index].canConnect = true
             if let address { devices[index].address = address }

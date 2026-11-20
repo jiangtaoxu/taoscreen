@@ -26,23 +26,25 @@ struct DesktopRemoteSecuritySettings: View {
             } else if center.hasSavedRemotePassword {
                 Label(L10n.text("已保存到本机，使用时需要验证"), systemImage: "key.fill").font(.caption).foregroundStyle(.secondary)
             }
-            Text(L10n.text("密码按账号和远程设备保存在此 Mac。点击「验证后解锁」后，请用此 Mac 的触控 ID 或登录密码授权。升级前保存的密码需要重新保存一次。"))
+            Text(L10n.text("密码仅存于这台 Mac，关闭 iCloud 同步。需要解锁时，先在远端画面选中密码框，再用这台 Mac 的触控 ID 或登录密码验证。"))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button(center.authenticatingRemotePassword ? L10n.text("正在验证本机身份…") : L10n.text("验证后解锁")) { center.unlockWithSavedPassword() }.disabled(!center.canUnlockWithSavedPassword)
             if let message = center.remoteSecurity.unlockMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            Divider()
-            Toggle(L10n.text("断开连接后锁定被控电脑"), isOn: Binding(get: { center.remoteSecurity.selectedLock }, set: { center.setRemoteDisconnectLock($0) }))
-                .disabled(!center.connected || !center.controlAllowed || !center.remoteSecurity.supported || center.remoteSecurity.lockChanging)
-            Text(center.remoteSecurity.lockStatus).font(.caption)
-                .foregroundStyle(center.remoteSecurity.lockFailure == nil ? Color.secondary : .orange)
-            if center.remoteSecurity.lockFailure != nil {
-                Button(L10n.text("重新确认断连锁屏")) { center.setRemoteDisconnectLock(center.remoteSecurity.retryLock ?? center.remoteSecurity.selectedLock) }
+            if !center.isDirect {
+                Divider()
+                Toggle(L10n.text("断开连接后锁定被控电脑"), isOn: Binding(get: { center.remoteSecurity.selectedLock }, set: { center.setRemoteDisconnectLock($0) }))
                     .disabled(!center.connected || !center.controlAllowed || !center.remoteSecurity.supported || center.remoteSecurity.lockChanging)
+                Text(center.remoteSecurity.lockStatus).font(.caption)
+                    .foregroundStyle(center.remoteSecurity.lockFailure == nil ? Color.secondary : .orange)
+                if center.remoteSecurity.lockFailure != nil {
+                    Button(L10n.text("重新确认断连锁屏")) { center.setRemoteDisconnectLock(center.remoteSecurity.retryLock ?? center.remoteSecurity.selectedLock) }
+                        .disabled(!center.connected || !center.controlAllowed || !center.remoteSecurity.supported || center.remoteSecurity.lockChanging)
+                }
+                Text(L10n.text("被控端确认后记住此设备的选择。手动断开或异常断连且重连失败时，由被控端发送系统锁屏快捷键；短暂掉线重连不会立即锁屏。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Text(L10n.text("被控端确认后记住此设备的选择。手动断开或异常断连且重连失败时，由被控端发送系统锁屏快捷键；短暂掉线重连不会立即锁屏。"))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .task(id: center.remotePasswordScope?.key) {
             password = ""; error = nil; scope = center.remotePasswordScope
@@ -62,10 +64,12 @@ struct DesktopLockedSessionBanner: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(center.controlAllowed ? L10n.text("远端已锁定 · 先点击远端密码输入框") : L10n.text("远端已锁定 · 仅观看"), systemImage: "lock.fill")
-            if center.controlAllowed {
+            if center.controlAllowed, center.remotePasswordScope != nil {
                 HStack {
-                    Button(unlockTitle) { center.unlockWithSavedPassword() }
-                        .disabled(!center.canUnlockWithSavedPassword)
+                    if center.hasSavedRemotePassword {
+                        Button(unlockTitle) { center.unlockWithSavedPassword() }
+                            .disabled(!center.canUnlockWithSavedPassword)
+                    }
                     Button(center.hasSavedRemotePassword ? L10n.text("密码设置…") : L10n.text("保存远程密码…")) {
                         center.sendInput(.init(kind: "release")); center.setRemoteShortcutsActive(false)
                         settingsPresented = true

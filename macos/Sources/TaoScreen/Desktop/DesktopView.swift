@@ -720,7 +720,7 @@ struct DesktopViewerSettings: View {
                 VStack(alignment: .leading, spacing: 14) {
                     inputSettings
                     displaySettings
-                    if !center.isDirect { securitySettings }
+                    if !center.isDirect || center.remotePasswordScope != nil { securitySettings }
                     DesktopMessage(center: center)
                     DesktopFileStatus(center: center)
                 }
@@ -854,7 +854,7 @@ struct DesktopViewerSettings: View {
             DisclosureGroup(isExpanded: $securityExpanded) {
                 DesktopRemoteSecuritySettings(center: center).padding(.top, 8)
             } label: {
-                rowLabel(L10n.text("登录密码与断连锁屏"), symbol: "key")
+                rowLabel(center.isDirect ? L10n.text("远程登录密码") : L10n.text("登录密码与断连锁屏"), symbol: "key")
             }
             .toggleStyle(.switch)
             .padding(.horizontal, 10)
@@ -1135,6 +1135,7 @@ private struct DesktopConsentView: View {
     @State private var control: Bool
     @State private var sound = false
     @State private var rememberDirectDevice = false
+    @State private var allowTrustedReconnect = false
 
     init(center: DesktopCenter) {
         self.center = center
@@ -1143,6 +1144,7 @@ private struct DesktopConsentView: View {
 
     var body: some View {
         let missing = center.permissions.snapshot.missing(control: control)
+        let canAuthorizeReconnect = rememberDirectDevice && (display == .main || display.virtualPreset != nil)
         return ScrollView { VStack(alignment: .leading, spacing: 18) {
             Label(L10n.text("远程桌面请求"), systemImage: "display.2").font(.title2.bold())
             Text(L10n.text("\(center.invitation?.peer.name ?? L10n.text("远程设备")) 希望查看这台电脑。共享期间，对方可看到所选屏幕中的全部内容。"))
@@ -1164,14 +1166,19 @@ private struct DesktopConsentView: View {
             Toggle(L10n.text("共享系统声音"), isOn: $sound)
             if center.canRememberDirectDevice {
                 Toggle(L10n.text("记为可信设备"), isOn: $rememberDirectDevice)
-                Text(L10n.text("记住设备身份。无人值守权限可稍后在「可信设备」中授权。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                if canAuthorizeReconnect {
+                    Toggle(L10n.text("允许此设备日后通过 Tailscale 一键连接"), isOn: $allowTrustedReconnect)
+                    Text(L10n.text("保留本次选定的屏幕、控制和声音权限。无人值守可在「可信设备」中开启或关闭。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             DesktopPermissionSection(permissions: center.permissions, control: control, restart: center.restartForPermissions)
             Text(L10n.text("本次请求约一分钟内有效。权限不足时可先在此电脑授权；如果请求已过期或需要重启，请让对方重新发起连接。"))
                 .font(.caption).foregroundStyle(.secondary)
             if let message = center.message { Text(message).font(.callout).foregroundStyle(.orange) }
-            Text(L10n.text("仅授权这一次连接。共享期间会保持显示器唤醒。休眠、退出登录或切换用户会停止共享。"))
+            Text(canAuthorizeReconnect && allowTrustedReconnect
+                ? L10n.text("共享期间会保持显示器唤醒。休眠、退出登录或切换用户会停止共享。")
+                : L10n.text("仅授权这一次连接。共享期间会保持显示器唤醒。休眠、退出登录或切换用户会停止共享。"))
                 .font(.caption).foregroundStyle(.secondary)
             if display.virtualPreset == nil {
                 Text(L10n.text("锁屏后连接会保留。允许控制时可远程输入该 Mac 的密码解锁。"))
@@ -1185,13 +1192,17 @@ private struct DesktopConsentView: View {
                 Spacer()
                 Button(L10n.text("拒绝"), role: .cancel) { center.reject(); dismiss() }
                 Button(L10n.text("接受并共享")) {
-                    Task { await center.accept(display: display, control: control, audio: sound, rememberDirectDevice: rememberDirectDevice) }
+                    Task {
+                        await center.accept(display: display, control: control, audio: sound, rememberDirectDevice: rememberDirectDevice,
+                                            allowTrustedReconnect: canAuthorizeReconnect && allowTrustedReconnect)
+                    }
                 }.buttonStyle(.borderedProminent)
                     .disabled(center.invitation == nil || !missing.isEmpty)
             }
         }.padding(24) }.frame(width: 560, height: 660)
         .onAppear { center.permissions.requireControl(control) }
         .onChange(of: control) { _, value in center.permissions.requireControl(value) }
+        .onChange(of: canAuthorizeReconnect) { _, value in if !value { allowTrustedReconnect = false } }
         .onChange(of: center.invitation?.id) { _, id in if id == nil { dismiss() } }
         .interactiveDismissDisabled()
     }

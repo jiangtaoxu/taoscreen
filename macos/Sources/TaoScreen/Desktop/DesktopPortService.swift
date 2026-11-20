@@ -200,7 +200,8 @@ final class DesktopPortService: ObservableObject {
                         closeCode: attempted?.closeCode.rawValue)
                     if failure == .authentication {
                         self.shutdown(reason: L10n.text("登录授权已失效，独立端口连接已停止。"))
-                        self.cloud?.requireLogin(L10n.text("独立端口服务登录已失效。")); return
+                        self.cloud?.requireLogin((error as? CloudCredentialStorageError)?.localizedDescription
+                            ?? L10n.text("独立端口服务登录已失效。")); return
                     }
                     if failure.endsSession { self.shutdown(reason: L10n.text("独立端口信令无效，连接已停止。")); return }
                     self.status = failure == .endpointUnavailable ? L10n.text("独立端口接口不可用，请确认服务端已升级") : L10n.text("独立端口信令中断，正在恢复…")

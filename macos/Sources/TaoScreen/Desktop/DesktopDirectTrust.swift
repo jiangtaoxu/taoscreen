@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import LocalAuthentication
 import Network
 import Security
 
@@ -89,26 +88,21 @@ struct DesktopTrustedStore {
     static let keychain = Self(read: { account in
         var query = query(account)
         query[kSecReturnData as String] = true
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        query[kSecUseAuthenticationContext as String] = context
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = DesktopFileKeychain.perform(interactive: false) { SecItemCopyMatching(query as CFDictionary, &item) }
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else { throw failure(status) }
         return data
     }, write: { account, data in
         let query = query(account)
-        if data.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
-            return
+        let status = DesktopFileKeychain.perform(interactive: false) {
+            if data.isEmpty { return SecItemDelete(query as CFDictionary) }
+            let value = [kSecValueData as String: data]
+            let updated = SecItemUpdate(query as CFDictionary, value as CFDictionary)
+            guard updated == errSecItemNotFound else { return updated }
+            return SecItemAdd(query.merging(value) { _, new in new } as CFDictionary, nil)
         }
-        let value = [kSecValueData as String: data]
-        var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(value) { _, new in new } as CFDictionary, nil)
-        }
+        if data.isEmpty, status == errSecItemNotFound { return }
         guard status == errSecSuccess else { throw failure(status) }
     })
 

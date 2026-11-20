@@ -244,11 +244,16 @@ final class DesktopCenter: ObservableObject, Identifiable {
         let id: UUID
         let send: (DesktopSignal) -> Void
         let finish: () -> Void
-        let remember: (() -> Bool)?
+        let remember: ((DesktopTrustedGrant?) -> Bool)?
+        let trustedPeerKey: Data?
         let authorizedGrant: (() -> DesktopTrustedGrant?)?
     }
     private var directConnection: DirectConnection?
     var canRememberDirectDevice: Bool { directConnection?.remember != nil }
+    private var authenticatedDirectPeerKey: Data? {
+        guard let link = (coordinator ?? self).directConnection, link.id == sessionID else { return nil }
+        return link.trustedPeerKey
+    }
     private var socket: URLSessionWebSocketTask?
     private let session = URLSession(configuration: .ephemeral)
     private var serviceTask: Task<Void, Never>?
@@ -541,7 +546,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                     let closeCode = attemptedSocket?.closeCode.rawValue
                     let failure = DesktopSignalFailure.classify(error, httpStatus: httpStatus, closeCode: closeCode)
                     if failure == .authentication {
-                        self.cloud?.requireLogin(failure.message)
+                        self.cloud?.requireLogin((error as? CloudCredentialStorageError)?.localizedDescription ?? failure.message)
                         return
                     }
                     let nsError = error as NSError
@@ -615,21 +620,22 @@ final class DesktopCenter: ObservableObject, Identifiable {
     }
 
     /// 先登记会话，随后由 connect 打开窗口、发送邀请；所有观看会话共享根中心的信令通道。
-    func prepareViewer(for peer: DesktopPeer) -> DesktopCenter {
+    func prepareViewer(for peer: DesktopPeer, sessionID: UUID = UUID()) -> DesktopCenter {
         if let existing = viewer(for: peer.id) { return existing }
         let viewer = DesktopCenter(defaults: viewerDefaults, permissions: permissions, passwordStore: passwordStore,
                                    securityInput: securityInput, isDirect: isDirect)
         viewer.coordinator = self; viewer.cloud = cloud; viewer.accountID = accountID ?? cloud?.account?.id
         viewer.online = online; viewer.supportsSignalResume = supportsSignalResume
         viewer.supportsSessionKeepalive = supportsSessionKeepalive
-        viewer.sessionID = UUID(); viewer.peer = peer; viewer.route = L10n.text("正在请求连接")
+        viewer.sessionID = sessionID; viewer.peer = peer; viewer.route = L10n.text("正在请求连接")
         viewer.restoreViewerPreferences()
         viewerSessions.append(viewer)
         return viewer
     }
 
     func openDirectConnection(id: UUID, peer: DesktopPeer, incoming: Bool, showWindow: Bool = true,
-                              trusted: Bool = false, remember: (() -> Bool)? = nil,
+                              trusted: Bool = false, remember: ((DesktopTrustedGrant?) -> Bool)? = nil,
+                              trustedPeerKey: Data? = nil,
                               authorizedGrant: (() -> DesktopTrustedGrant?)? = nil,
                               send: @escaping (DesktopSignal) -> Void, finish: @escaping () -> Void) -> Bool {
         guard isDirect, directConnection == nil, localSessionAvailable else { return false }
@@ -637,7 +643,8 @@ final class DesktopCenter: ObservableObject, Identifiable {
             guard availableForInvitation, DesktopLocalSession.current.canStart(unattended: trusted),
                   !trusted || authorizedGrant?() != nil else { return false }
         }
-        directConnection = .init(id: id, send: send, finish: finish, remember: remember, authorizedGrant: authorizedGrant)
+        directConnection = .init(id: id, send: send, finish: finish, remember: remember, trustedPeerKey: trusted ? trustedPeerKey : nil,
+                                 authorizedGrant: authorizedGrant)
         online = true
         RemoteAvailability.shared.setActive(.direct, true)
         message = nil
@@ -647,8 +654,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 Task { [weak self] in await self?.acceptTrustedDirect(request) }
             } else { presentInvitation(request) }
         } else {
-            let viewer = prepareViewer(for: peer)
-            viewer.sessionID = id
+            let viewer = prepareViewer(for: peer, sessionID: id)
             viewer.unattendedSession = trusted
             if showWindow { showDesktopWindow(sessionID: viewer.id) }
             viewer.armTimeout(id, seconds: 60, message: trusted ? L10n.text("对方未能启动无人值守共享。") : L10n.text("对方未在一分钟内确认免登录连接。"))
@@ -732,7 +738,8 @@ final class DesktopCenter: ObservableObject, Identifiable {
         if isDirect { finishDirectConnection() }
     }
 
-    func accept(display: DesktopShareDisplay, control: Bool, audio: Bool, rememberDirectDevice: Bool = false) async {
+    func accept(display: DesktopShareDisplay, control: Bool, audio: Bool, rememberDirectDevice: Bool = false,
+                allowTrustedReconnect: Bool = false) async {
         guard let invitation, sessionID == nil, online else { return }
         guard checkPermissions(control: control, prompt: true) else {
             permissions.remind(requester: invitation.peer.name, control: control)
@@ -740,11 +747,11 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
         guard self.invitation?.id == invitation.id else { return }
         await startSharing(invitation, display: display, control: control, audio: audio, unattended: false,
-                           rememberDirectDevice: rememberDirectDevice)
+                           rememberDirectDevice: rememberDirectDevice, allowTrustedReconnect: allowTrustedReconnect)
     }
 
     private func startSharing(_ invitation: DesktopInvitation, display: DesktopShareDisplay, control: Bool, audio: Bool,
-                              unattended: Bool, rememberDirectDevice: Bool = false) async {
+                              unattended: Bool, rememberDirectDevice: Bool = false, allowTrustedReconnect: Bool = false) async {
         let grant = isDirect && unattended ? directConnection?.authorizedGrant?() : nil
         let authorized = isDirect ? (directConnection?.id == invitation.id && (!unattended ||
             (grant?.shareDisplay == display && grant?.control == control && grant?.audio == audio)))
@@ -800,7 +807,10 @@ final class DesktopCenter: ObservableObject, Identifiable {
             try checkVirtualDisplay()
             privacyActive = privacyRequested && !localSession.locked
             privacyChanging = false
-            let paired = isDirect && !unattended && rememberDirectDevice && directConnection?.remember?() == true
+            let reconnectGrant: DesktopTrustedGrant? = if allowTrustedReconnect, display == .main || display.virtualPreset != nil {
+                .init(control: control, audio: audio, virtualDisplayPreset: display.virtualPreset)
+            } else { nil }
+            let paired = isDirect && !unattended && rememberDirectDevice && directConnection?.remember?(reconnectGrant) == true
             send(.init(type: "accept", id: id, to: peer?.id,
                        payload: .init(control: control, audio: audio, files: control && !restrictedDirectSession, paired: paired ? true : nil)))
         } catch {
@@ -954,7 +964,9 @@ final class DesktopCenter: ObservableObject, Identifiable {
             rtc?.sendCursor(.init(action: .status, showsCursor: self.capture?.showsCursor ?? true))
             self.sendPrivacyStatus()
             self.sendVideoStatus()
-            if !self.isDirect { rtc?.sendSecurity(.init(action: .status, lockOnDisconnect: self.hostSecurity.lockOnDisconnect)) }
+            if !self.isDirect || self.authenticatedDirectPeerKey != nil {
+                rtc?.sendSecurity(.init(action: .status, lockOnDisconnect: self.hostSecurity.lockOnDisconnect))
+            }
         }
         rtc.onSecurity = { [weak self] value in
             guard self?.sessionID == id else { return }; self?.receiveRemoteSecurity(value)
@@ -1465,7 +1477,9 @@ final class DesktopCenter: ObservableObject, Identifiable {
         sendInput(.init(kind: "key", down: false, key: 9, flags: CGEventFlags.maskCommand.rawValue))
     }
     var remotePasswordScope: DesktopRemotePasswordScope? {
-        guard !isHost, let accountID, let peer else { return nil }
+        guard !isHost, let peer else { return nil }
+        if isDirect { return authenticatedDirectPeerKey.map(DesktopRemotePasswordScope.init(trustedPeerKey:)) }
+        guard let accountID else { return nil }
         return .init(accountID: accountID, peerID: peer.id)
     }
     func refreshRemotePasswordAvailability() {
@@ -1536,7 +1550,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
     }
     func setRemoteDisconnectLock(_ enabled: Bool) {
-        guard !isHost, connected, controlAllowed, let value = remoteSecurity.configure(enabled) else { return }
+        guard !isDirect, !isHost, connected, controlAllowed, let value = remoteSecurity.configure(enabled) else { return }
         sendSecurityConfiguration(value)
     }
     private func sendSecurityConfiguration(_ value: DesktopRemoteSecurityMessage) {
@@ -1549,20 +1563,21 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
     }
     func receiveRemoteSecurity(_ value: DesktopRemoteSecurityMessage) {
-        guard !isDirect, value.isValid, sessionID != nil else { return }
+        guard value.isValid, sessionID != nil, !isDirect || authenticatedDirectPeerKey != nil else { return }
         if !isHost {
             let oldPreference = remoteSecurity.preference
-            if let configuration = remoteSecurity.receive(value) { sendSecurityConfiguration(configuration) }
+            if let configuration = remoteSecurity.receive(value, configureLock: !isDirect) { sendSecurityConfiguration(configuration) }
             if oldPreference != remoteSecurity.preference { saveViewerPreferences() }
             return
         }
-        if value.action == .configure, let enabled = value.lockOnDisconnect {
+        if !isDirect, value.action == .configure, let enabled = value.lockOnDisconnect {
             let accepted = hostSecurity.configure(enabled, authorized: controlAllowed && localSessionAvailable)
             rtc?.sendSecurity(.init(action: .status, requestID: value.requestID, lockOnDisconnect: hostSecurity.lockOnDisconnect,
                                     failure: accepted ? nil : .permission))
         } else if value.action == .unlock, let id = value.requestID, let password = value.password {
             let current = DesktopLocalSession.current
-            var failure = hostSecurity.authorizeUnlock(id, authorized: connected && controlAllowed && input.enabled && localSessionAvailable,
+            let trustedControl = !isDirect || directConnection?.authorizedGrant?()?.control == true
+            var failure = hostSecurity.authorizeUnlock(id, authorized: trustedControl && connected && controlAllowed && input.enabled && localSessionAvailable,
                                                        locked: current.canHost && current.locked && localSession.locked,
                                                        now: ProcessInfo.processInfo.systemUptime)
             if failure == nil {

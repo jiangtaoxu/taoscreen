@@ -58,7 +58,10 @@ final class DesktopAccountState: ObservableObject {
             let saved = try JSONDecoder().decode(CloudAccount.self, from: data)
             account = saved
             serverText = saved.server
-            guard let credentials = try CloudKeychain.read(saved.id) else { return }
+            guard let credentials = try CloudKeychain.read(saved.id) else {
+                message = L10n.text("无法静默恢复登录。请在「账号连接」中重新登录。")
+                return
+            }
             guard credentials.account == saved, credentials.deviceID == deviceID else {
                 throw CloudError(L10n.text("登录凭据与当前账号或设备不匹配，请重新登录。"))
             }

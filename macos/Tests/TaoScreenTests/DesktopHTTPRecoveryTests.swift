@@ -12,7 +12,7 @@ struct DesktopHTTPRecoveryTests {
             deviceID: UUID(), accessToken: "route-test-access", refreshToken: "route-test-refresh",
             accessExpiresAt: Date().addingTimeInterval(3600))
         let api = DesktopAPI(server: server, credentials: credentials,
-                             persist: { _ in Issue.record("路由 404 不应改写登录凭据") }, configuration: configuration)
+                             persist: { _, _ in Issue.record("路由 404 不应改写登录凭据") }, configuration: configuration)
         let portsSocket = try await api.portsRequest()
         #expect(portsSocket.url?.absoluteString == "wss://desktop-route.example.test/v1/ports/signal")
         #expect(portsSocket.value(forHTTPHeaderField: "Authorization") == "Bearer route-test-access")
