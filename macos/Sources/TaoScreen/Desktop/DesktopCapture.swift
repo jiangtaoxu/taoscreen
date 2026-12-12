@@ -36,6 +36,39 @@ enum DesktopVideoQuality {
     }
 }
 
+enum DesktopCaptureStartupError: LocalizedError {
+    case displayUnavailable, noFrame
+    var errorDescription: String? {
+        switch self {
+        case .displayUnavailable: return L10n.text("被控 Mac 的所选屏幕尚未就绪或已断开，请检查显示器后重试。")
+        case .noFrame: return L10n.text("被控 Mac 未能及时采集到第一帧画面，请检查屏幕唤醒状态和录屏权限。")
+        }
+    }
+}
+
+/// 每条采集流独立等待首帧，允许首帧在 startCapture 返回之前到达。
+final class DesktopFirstFrame: Sendable {
+    private let signal = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+
+    func received() {
+        signal.continuation.yield(())
+        signal.continuation.finish()
+    }
+
+    func stop() { signal.continuation.finish(throwing: CancellationError()) }
+
+    func wait(timeout: Duration = .seconds(8)) async throws {
+        let deadline = Task { [signal] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            signal.continuation.finish(throwing: DesktopCaptureStartupError.noFrame)
+        }
+        defer { deadline.cancel() }
+        var iterator = signal.stream.makeAsyncIterator()
+        guard try await iterator.next() != nil else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+}
+
 final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     @MainActor private var stream: SCStream?
     @MainActor private var configuration: SCStreamConfiguration?
@@ -53,6 +86,9 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let capturer: RTCVideoCapturer
     private let queue = DispatchQueue(label: "taoscreen.desktop.capture")
     private let audioDelivery = DesktopAudioMailbox()
+    private let firstFrame = DesktopFirstFrame()
+    private var deliveredFrame = false // 只在串行采集队列读写
+    @MainActor private var stopped = false
     var audio: (@MainActor @Sendable (Data) -> Void)?
     var failed: (@Sendable (NSError) -> Void)?
 
@@ -62,7 +98,10 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     @MainActor func start(displayID: CGDirectDisplayID, sound: Bool, showsCursor: Bool = true,
                           excludingWindowIDs: Set<CGWindowID> = [], preset: DesktopVideoPreset = .ultra) async throws {
-        let filter = try await Self.contentFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
+        let filter = try await Self.contentFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs,
+                                                  isCurrent: { !self.stopped })
+        guard !stopped else { throw CancellationError() }
+        DesktopSessionLog.record("capture-display-ready")
         let config = DesktopVideoQuality.configuration(points: filter.contentRect.size,
             pixelScale: CGFloat(filter.pointPixelScale), sound: sound, showsCursor: showsCursor, preset: preset)
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -70,21 +109,43 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if sound { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         self.stream = stream
         try await stream.startCapture()
-        guard self.stream === stream else { return }
+        try await firstFrame.wait()
+        guard self.stream === stream else { throw CancellationError() }
+        DesktopSessionLog.record("capture-first-frame")
         configuration = config
         capturePoints = filter.contentRect.size; pixelScale = CGFloat(filter.pointPixelScale)
         self.sound = sound; self.preset = preset
         self.showsCursor = showsCursor
     }
 
-    @MainActor static func contentFilter(displayID: CGDirectDisplayID, excludingWindowIDs: Set<CGWindowID>) async throws -> SCContentFilter {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else { throw CloudError(L10n.text("所选屏幕已断开。")) }
-        let excluded = content.windows.filter { excludingWindowIDs.contains($0.windowID) }
-        guard Set(excluded.map(\.windowID)) == excludingWindowIDs else {
-            throw CloudError(L10n.text("无法从远程画面排除隐私屏，共享已停止，请重新连接。"))
+    /// 只轮询所选屏幕尚未出现的情况。权限错误和隐私屏校验失败立即向上传递。
+    @MainActor static func waitForDisplay<T>(timeout: Duration = .seconds(5), isCurrent: () -> Bool,
+                                            probe: () async throws -> T?) async throws -> T {
+        let deadline = ContinuousClock.now + timeout
+        while isCurrent() {
+            try Task.checkCancellation()
+            let result = try await probe()
+            try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
+            if let result { return result }
+            guard ContinuousClock.now < deadline else { throw DesktopCaptureStartupError.displayUnavailable }
+            try await Task.sleep(for: .milliseconds(100))
         }
-        return SCContentFilter(display: display, excludingWindows: excluded)
+        throw CancellationError()
+    }
+
+    @MainActor static func contentFilter(displayID: CGDirectDisplayID, excludingWindowIDs: Set<CGWindowID>,
+                                         isCurrent: () -> Bool = { true }) async throws -> SCContentFilter {
+        try await waitForDisplay(isCurrent: isCurrent) {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == displayID }),
+                  display.width > 0, display.height > 0 else { return nil }
+            let excluded = content.windows.filter { excludingWindowIDs.contains($0.windowID) }
+            guard Set(excluded.map(\.windowID)) == excludingWindowIDs else {
+                throw CloudError(L10n.text("无法从远程画面排除隐私屏，共享已停止，请重新连接。"))
+            }
+            return SCContentFilter(display: display, excludingWindows: excluded)
+        }
     }
     /// 调用方串行更新；采集尚未启动时，启动完成后再应用最新偏好。
     @MainActor func setCursorVisible(_ visible: Bool) async throws -> Bool {
@@ -116,6 +177,8 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try await update.value
     }
     @MainActor func stop() async {
+        stopped = true
+        firstFrame.stop()
         audioDelivery.close()
         let old = stream; stream = nil; configuration = nil
         let updates = configurationUpdates; configurationUpdates = nil
@@ -129,6 +192,7 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
                   let image = sampleBuffer.imageBuffer else { return }
+            if !deliveredFrame { deliveredFrame = true; firstFrame.received() }
             let nanos = Int64(CMTimeGetSeconds(sampleBuffer.presentationTimeStamp) * 1_000_000_000)
             source.capturer(capturer, didCapture: RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: image), rotation: ._0, timeStampNs: nanos))
         } else if type == .audio {

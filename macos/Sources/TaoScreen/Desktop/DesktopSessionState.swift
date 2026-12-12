@@ -1,6 +1,7 @@
 import AppKit
 import IOKit.pwr_mgt
 import OSLog
+import Network
 import ScreenCaptureKit
 
 /// 会话时长使用单调时钟，系统校时和同一会话的网络恢复不会重置计时。
@@ -146,5 +147,25 @@ final class DesktopDisplayActivity {
     func stop() {
         if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
         if activityAssertion != 0 { IOPMAssertionRelease(activityAssertion); activityAssertion = 0 }
+    }
+}
+
+/// 只在唤醒后等待系统网络路径。按需连接允许请求触发 VPN，实际在线仍以服务器 hello 为准。
+enum DesktopWakeNetwork {
+    static func wait() async -> Bool {
+        let monitor = NWPathMonitor()
+        let statuses = AsyncStream<NWPath.Status>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        monitor.pathUpdateHandler = { path in statuses.continuation.yield(path.status) }
+        monitor.start(queue: DispatchQueue(label: "taoscreen.wake.network"))
+        defer { monitor.cancel() }
+        return await wait(for: statuses.stream)
+    }
+
+    static func wait(for statuses: AsyncStream<NWPath.Status>) async -> Bool {
+        for await status in statuses {
+            if Task.isCancelled { return false }
+            if status == .satisfied || status == .requiresConnection { return true }
+        }
+        return false
     }
 }
