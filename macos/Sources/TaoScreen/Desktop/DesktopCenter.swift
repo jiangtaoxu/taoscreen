@@ -41,6 +41,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
     @Published private(set) var online = false
     @Published private(set) var status = L10n.text("未开启")
     @Published private(set) var peers: [DesktopPeer] = []
+    @Published private(set) var peerRefreshFailed = false
     @Published private(set) var invitation: DesktopInvitation?
     @Published private(set) var peer: DesktopPeer?
     @Published private(set) var isHost = false
@@ -233,7 +234,10 @@ final class DesktopCenter: ObservableObject, Identifiable {
     private var observations: Set<AnyCancellable> = []
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
-    private var sessionSuspended = false
+    private var sleeping = false
+    private var inactiveUser = false
+    var sessionSuspended: Bool { sleeping || inactiveUser }
+    private var needsNetworkCheck = false
     private var localSession = DesktopLocalSession.current
     private let displayActivity = DesktopDisplayActivity()
     private var captureRestartTask: Task<Void, Never>?
@@ -261,7 +265,6 @@ final class DesktopCenter: ObservableObject, Identifiable {
     private var sendTask: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var disconnectTimeout: Task<Void, Never>?
-    private var configuration: DesktopConfiguration?
     private var rtc: DesktopRTC?
     private var capture: DesktopCapture?
     private let input = DesktopInputReceiver()
@@ -293,29 +296,26 @@ final class DesktopCenter: ObservableObject, Identifiable {
         guard lockObserver == nil else { return }
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in self?.permissions.refresh() }.store(in: &observations)
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
-            .sink { [weak self] _ in Task { @MainActor in self?.suspendSharing(L10n.text("电脑进入睡眠，共享已停止。")) } }.store(in: &observations)
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)
-            .sink { [weak self] _ in Task { @MainActor in self?.localSessionChanged() } }.store(in: &observations)
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-            .sink { [weak self] _ in Task { @MainActor in
-                guard let self else { return }
-                self.sessionSuspended = false; self.shutdown()
-                if !self.isDirect { self.reconcile() }
-            } }.store(in: &observations)
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            // 睡眠通知返回前发起 WebSocket 关闭，避免把清理留到下一次唤醒。
+            let observer = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWorkspaceChange(name) }
+            }
+            AnyCancellable { workspace.removeObserver(observer) }.store(in: &observations)
+        }
         lockObserver = DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.localSessionChanged(locked: true) }
         }
         unlockObserver = DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.localSessionChanged(locked: false) }
         }
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
-            .sink { [weak self] _ in Task { @MainActor in self?.localSessionChanged() } }.store(in: &observations)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in
                 guard let self, self.isHost else { return }
                 if self.capture != nil, self.virtualDisplay?.isExtended == false {
-                    self.endVirtualDisplaySharing(L10n.text("虚拟屏已断开或进入镜像模式，共享已停止。"))
+                    self.endSharingWithReason(L10n.text("虚拟屏已断开或进入镜像模式，共享已停止。"))
                 } else if self.privacyRequested {
                     self.refreshPrivacy()
                 }
@@ -324,9 +324,33 @@ final class DesktopCenter: ObservableObject, Identifiable {
             .sink { [weak self] _ in self?.privacyCurtain.stop() }.store(in: &observations)
     }
 
-    private func suspendSharing(_ reason: String) {
-        sessionSuspended = true
-        disconnectAll(reason)
+    // 睡眠和切换用户可交错发生。锁屏仍允许已授权的无人值守连接。
+    func handleWorkspaceChange(_ name: Notification.Name) {
+        switch name {
+        case NSWorkspace.willSleepNotification:
+            sleeping = true
+            needsNetworkCheck = true
+            DesktopSessionLog.record("system-sleep")
+            shutdown(reason: L10n.text("电脑进入睡眠，共享已停止。"))
+            return
+        case NSWorkspace.didWakeNotification:
+            // 若进程未收到睡眠通知，旧连接也不能继续作为在线依据。
+            if !sleeping { shutdown() }
+            sleeping = false
+            needsNetworkCheck = true
+            DesktopSessionLog.record("system-wake")
+        case NSWorkspace.sessionDidResignActiveNotification:
+            inactiveUser = true
+            shutdown(reason: L10n.text("当前用户会话已离开，共享已停止。"))
+            return
+        case NSWorkspace.sessionDidBecomeActiveNotification:
+            inactiveUser = false
+            localSessionChanged()
+        default: return
+        }
+        guard !sessionSuspended else { return }
+        localSession = .current
+        if !isDirect { reconcile() }
     }
 
     private var localSessionAvailable: Bool {
@@ -379,7 +403,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                     self.restartCapture(reason: "system-stopped-stream")
                 } else {
                     let reason = L10n.text("屏幕采集已停止：\(error.localizedDescription)")
-                    if self.virtualDisplay != nil { self.endVirtualDisplaySharing(reason) }
+                    if self.virtualDisplay != nil { self.endSharingWithReason(reason) }
                     else { self.disconnect(reason) }
                 }
             }
@@ -422,7 +446,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
             } catch {
                 guard !Task.isCancelled, self.sessionID == id, self.captureGeneration == token else { return }
                 let reason = L10n.text("无法恢复屏幕采集：\(error.localizedDescription)")
-                if self.virtualDisplay != nil { self.endVirtualDisplaySharing(reason) }
+                if self.virtualDisplay != nil || error is DesktopCaptureStartupError { self.endSharingWithReason(reason) }
                 else { self.disconnect(reason) }
             }
         }
@@ -475,6 +499,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
             settingsAccountID = settingsAccount
             unattended = .load(accountID: settingsAccount, defaults: DesktopRuntime.defaults)
         }
+        guard !sessionSuspended else { return }
         let next = enabled ? settingsAccount : nil
         if next == accountID, serviceTask != nil { return }
         shutdown()
@@ -486,6 +511,12 @@ final class DesktopCenter: ObservableObject, Identifiable {
         let token = generation
         serviceTask = Task { [weak self] in
             guard let self else { return }
+            if self.needsNetworkCheck {
+                self.status = L10n.text("唤醒后正在等待网络恢复…")
+                guard await DesktopWakeNetwork.wait(), !Task.isCancelled, self.generation == token else { return }
+                self.needsNetworkCheck = false
+                DesktopSessionLog.record("wake-network-ready")
+            }
             var attempt = 0
             while !Task.isCancelled, self.generation == token {
                 var attemptedSocket: URLSessionWebSocketTask?
@@ -493,9 +524,9 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 var permanentFailure = false
                 do {
                     self.status = self.signalRecovering ? L10n.text("正在恢复桌面信令…") : L10n.text("正在连接服务…")
-                    self.configuration = try await api.desktopConfiguration()
+                    let configuration = try await api.desktopConfiguration()
                     guard self.generation == token, !Task.isCancelled else { return }
-                    self.relayAvailable = self.configuration?.relayAvailable == true
+                    self.relayAvailable = configuration.relayAvailable
                     var request = try await api.desktopRequest()
                     request.timeoutInterval = 15
                     guard self.generation == token, !Task.isCancelled else { return }
@@ -600,17 +631,23 @@ final class DesktopCenter: ObservableObject, Identifiable {
     }
 
     func refresh() async {
-        guard enabled, let api = cloud?.peerClient else { return }
-        let token = generation
+        guard enabled, !sessionSuspended, let socket, let api = cloud?.peerClient else { return }
         do {
             let peers = try await api.desktopPeers()
-            guard generation == token else { return }
+            guard self.socket === socket, !Task.isCancelled else { return }
+            peerRefreshFailed = false
             self.peers = peers
-        } catch { /* 在线服务循环负责显示连接错误；单次刷新失败不清空当前会话。 */ }
+        } catch {
+            guard self.socket === socket, !Task.isCancelled else { return }
+            // 会话单独保留；不能继续把旧设备列表显示为在线。
+            peers = []
+            peerRefreshFailed = true
+            DesktopSessionLog.record("peer-refresh-failed")
+        }
     }
 
     func connect(to peer: DesktopPeer) {
-        guard coordinator == nil, online, invitation == nil else { return }
+        guard coordinator == nil, online, invitation == nil, peers.contains(where: { $0.id == peer.id }) else { return }
         if let existing = viewer(for: peer.id) { showDesktopWindow(sessionID: existing.id); return }
         let viewer = prepareViewer(for: peer)
         showDesktopWindow(sessionID: viewer.id)
@@ -776,6 +813,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         armTimeout(id, seconds: 45, message: L10n.text("桌面连接超时。"))
         do {
             localSession = .current
+            try displayActivity.start()
             let displayID: CGDirectDisplayID
             switch display {
             case .main:
@@ -783,7 +821,6 @@ final class DesktopCenter: ObservableObject, Identifiable {
             case let .fixed(selectedID):
                 displayID = selectedID
             case let .virtual(preset):
-                try displayActivity.start()
                 let created = try DesktopVirtualDisplay(preset: preset)
                 virtualDisplay = created
                 displayID = created.id
@@ -794,7 +831,6 @@ final class DesktopCenter: ObservableObject, Identifiable {
             }
             input.displayID = displayID; input.enabled = control
             try preparePrivacyCurtain()
-            if virtualDisplay == nil { try displayActivity.start() }
             captureRecovery = DesktopCaptureRecovery()
             try await prepareRTC(id: id, host: true)
             guard sessionID == id, let rtc else { return }
@@ -816,7 +852,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         } catch {
             guard sessionID == id else { return }
             if !reportCapturePermissionFailure(error) {
-                if display.virtualPreset != nil { endVirtualDisplaySharing(error.localizedDescription) }
+                if error is DesktopCaptureStartupError || display.virtualPreset != nil { endSharingWithReason(error.localizedDescription) }
                 else { disconnect(error.localizedDescription) }
             }
         }
@@ -828,7 +864,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
     }
 
-    private func endVirtualDisplaySharing(_ reason: String) {
+    private func endSharingWithReason(_ reason: String) {
         if let id = sessionID, let peer {
             send(.init(type: "end", id: id, to: peer.id, payload: .init(message: reason)))
         }
@@ -1073,9 +1109,11 @@ final class DesktopCenter: ObservableObject, Identifiable {
     }
 
     func receive(_ signal: DesktopSignal) async {
+        guard !sessionSuspended else { return }
         let token = generation
         if signal.type == "hello" {
             for viewer in viewerSessions { await viewer.receive(signal) }
+            guard generation == token, !sessionSuspended else { return }
             online = true
             supportsSignalResume = signal.payload?.resume == true
             supportsSessionKeepalive = signal.payload?.keepalive == true
@@ -1101,6 +1139,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
         if signal.type == "invite", let from = signal.from {
             guard availableForInvitation else { send(.init(type: "reject", id: id, to: from)); return }
+            DesktopSessionLog.record("desktop-invite")
             // 名称从已认证的通讯录获取，不使用请求携带的名称。
             await refresh()
             guard generation == token else { return }
@@ -1669,10 +1708,12 @@ final class DesktopCenter: ObservableObject, Identifiable {
         for viewer in viewerSessions { viewer.disconnect(reason, notify: notify) }
         disconnect(reason, notify: notify)
     }
-    func shutdown() {
+    func shutdown(reason: String? = nil) {
         permissions.clearReminder()
         if !isDirect { RemoteAvailability.shared.setActive(.desktop, false) }
-        disconnectAll()
+        disconnectAll(sessionID != nil || invitation != nil || !viewerSessions.isEmpty ? reason : nil)
+        peerRefreshFailed = false
+        if let reason { status = reason }
         generation = UUID(); accountID = nil; online = false; peers = []
         serviceTask?.cancel(); serviceTask = nil; maintenance?.cancel(); maintenance = nil
         heartbeatTask?.cancel(); heartbeatTask = nil; supportsSignalResume = false

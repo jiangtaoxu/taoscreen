@@ -37,6 +37,8 @@ struct DesktopView: View {
                 if !center.enabled {
                     ContentUnavailableView(L10n.text("连接你的另一台 Mac"), systemImage: "display.2",
                         description: Text(L10n.text("在两台 Mac 上登录同一账户，并开启远程桌面。")))
+                } else if devices.isEmpty && center.online && center.peerRefreshFailed {
+                    ContentUnavailableView(L10n.text("设备列表刷新失败，请检查网络后重试。"), systemImage: "network.slash")
                 } else if devices.isEmpty {
                     ContentUnavailableView(L10n.text("暂无在线设备"), systemImage: "desktopcomputer",
                         description: Text(L10n.text("在另一台 Mac 登录相同账户并开启远程桌面。设备列表会自动更新。")))
@@ -191,7 +193,7 @@ private struct DesktopAvailableCard: View {
             DesktopDeviceIcon()
             VStack(alignment: .leading, spacing: 5) {
                 Text(peer.name).font(.headline).lineLimit(1).help(peer.name)
-                Text(L10n.text("在线 · 可连接")).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.text("信令在线")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
             Button(L10n.text("端口映射")) { portService.openMapping(for: peer); openWindow(id: "ports") }
