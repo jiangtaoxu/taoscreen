@@ -107,6 +107,8 @@ final class RemoteSurface extends FrameLayout implements VideoSink, TextureView.
         }
     }
 
+    void awaitNextFrame() { shown = false; }
+
     void release() {
         clearGesture();
         if (rendering) {

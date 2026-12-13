@@ -100,14 +100,25 @@ final class DesktopRtc implements AutoCloseable {
         });
     }
 
-    void offer() {
+    void restartIce() {
+        if (closed || !answered || settingAnswer || connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
+        offered = false;
+        answered = false;
+        offer(true);
+    }
+
+    void offer() { offer(false); }
+
+    private void offer(boolean restart) {
+        MediaConstraints constraints = new MediaConstraints();
+        if (restart) constraints.mandatory.add(new MediaConstraints.KeyValuePair("IceRestart", "true"));
         connection.createOffer(sdpCallback("无法生成桌面连接请求", offer ->
                 connection.setLocalDescription(sdpCallback("无法应用本地连接参数", ignored -> {
-                    listener.signal("offer", TaoApi.json("sdp", offer.description));
+                    listener.signal("offer", TaoApi.json("sdp", offer.description, "iceRestart", restart));
                     offered = true;
                     for (IceCandidate value : pendingLocal) sendCandidate(value);
                     pendingLocal.clear();
-                }), offer)), new MediaConstraints());
+                }), offer)), constraints);
     }
 
     void answer(String sdp) {

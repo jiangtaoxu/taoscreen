@@ -144,7 +144,7 @@ final class TaoApi {
 
     WebSocket openSignal(WebSocketListener listener) throws Exception {
         HttpUrl signalUrl = origin.newBuilder().encodedPath("/v1/desktop/signal")
-                .addQueryParameter("role", "viewer").build();
+                .addQueryParameter("role", "viewer").addQueryParameter("presence", "1").build();
         Request request = requestBuilder(signalUrl.encodedPath(), access()).url(signalUrl).build();
         return HTTP.newWebSocket(request, listener);
     }

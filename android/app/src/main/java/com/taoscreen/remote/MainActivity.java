@@ -35,6 +35,7 @@ import org.webrtc.PeerConnection;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -356,7 +357,13 @@ public final class MainActivity extends Activity {
             else expected.socket = socket;
             if (signal == expected && expected.ready) refreshDevices("正在读取在线设备…");
         }, error -> {
-            if (signal == expected) closeSignal();
+            if (signal != expected) return;
+            if (viewing != null && viewing.recovering && error instanceof IOException
+                    && !(error instanceof javax.net.ssl.SSLException) && !(error instanceof TaoApi.ApiError)) {
+                signalLost(expected, "暂时无法恢复桌面信令");
+                return;
+            }
+            closeSignal();
             accountError(error);
         });
     }
@@ -370,13 +377,17 @@ public final class MainActivity extends Activity {
     private final class Signal extends WebSocketListener {
         WebSocket socket;
         boolean ready;
-        boolean keepalive;
+        boolean keepalive, resume;
         @Override public void onMessage(WebSocket current, String text) {
             ui.post(() -> {
                 if (signal != this || destroyed) return;
                 socket = current;
                 try { receive(this, new JSONObject(text)); }
-                catch (org.json.JSONException error) { signalLost(this, "服务端信令格式无效"); }
+                catch (org.json.JSONException error) {
+                    resume = false;
+                    if (viewing != null) endViewing("服务端信令格式无效", false);
+                    signalLost(this, "服务端信令格式无效");
+                }
             });
         }
         @Override public void onClosing(WebSocket current, int code, String reason) {
@@ -393,6 +404,11 @@ public final class MainActivity extends Activity {
             ui.post(() -> {
                 if (signal != this || destroyed) return;
                 if (code == 401) expireLogin();
+                else if (code == 403 || error instanceof javax.net.ssl.SSLException) {
+                    closeSignal();
+                    if (viewing != null) endViewing("无法验证信令服务或设备授权", false);
+                    else showDevices("无法验证信令服务或设备授权");
+                }
                 else signalLost(this, code == 409 ? "此设备已有信令连接，请稍后刷新" : "无法连接桌面信令，请刷新设备");
             });
         }
@@ -402,7 +418,9 @@ public final class MainActivity extends Activity {
         if (signal != expected) return;
         closeSignal();
         peers = java.util.Collections.emptyList();
-        if (viewing != null) endViewing(reason, false);
+        if (viewing != null && (viewing.recovering || (viewing.established && expected.resume))) {
+            viewing.recoverSignal();
+        } else if (viewing != null) endViewing(reason, false);
         else showDevices(reason);
     }
 
@@ -421,11 +439,20 @@ public final class MainActivity extends Activity {
             case "hello" -> {
                 connection.ready = true;
                 connection.keepalive = payload.optBoolean("keepalive");
-                if (!busy) refreshDevices("正在读取在线设备…");
+                connection.resume = payload.optBoolean("resume");
+                if (viewing != null && viewing.recovering) {
+                    viewing.resumeToken = UUID.randomUUID().toString();
+                    if (!connection.resume) endViewing("服务端不支持恢复原会话", false);
+                    else if (!signalMessage("resume", viewing.id, viewing.device.id(),
+                            TaoApi.json("resume_token", viewing.resumeToken))) signalLost(connection, "恢复请求未能发送");
+                } else if (!busy) refreshDevices("正在读取在线设备…");
+            }
+            case "peers_changed" -> {
+                if (viewing == null) refreshDevices("正在更新设备列表…");
             }
             case "session_revoked" -> expireLogin();
             case "heartbeat" -> {
-                if (viewing != null && viewing.connected && connection.keepalive) {
+                if (viewing != null && viewing.established && !viewing.recovering && connection.keepalive) {
                     signalMessage("keepalive", viewing.id, viewing.device.id(), null);
                 }
             }
@@ -437,6 +464,24 @@ public final class MainActivity extends Activity {
                 if (current == null || !current.id.equalsIgnoreCase(id)
                         || (!type.equals("error") && !current.device.id().equalsIgnoreCase(from))) return;
                 switch (type) {
+                    case "resumed" -> {
+                        if (!current.recovering || current.resumeToken == null ||
+                                !current.resumeToken.equals(payload.optString("resume_token"))) return;
+                        current.recovering = false;
+                        current.resumeToken = null;
+                        ui.removeCallbacks(current.recoveryDeadline);
+                        ui.removeCallbacks(current.reconnect);
+                        current.attempt = 0;
+                        for (JSONObject candidate : current.queuedIce) {
+                            if (!signalMessage("candidate", current.id, current.device.id(), candidate)) {
+                                endViewing("未能恢复媒体连接", false);
+                                return;
+                            }
+                        }
+                        current.queuedIce.clear();
+                        current.updateControls();
+                        if (!current.connected) current.scheduleRestart();
+                    }
                     case "accept" -> {
                         if (current.accepted) return;
                         current.accepted = true;
@@ -468,7 +513,7 @@ public final class MainActivity extends Activity {
             try {
                 if (engine == null) engine = new DesktopRtc.Engine(this);
                 viewing = new Viewing(device, ice);
-                if (!signalMessage("invite", viewing.id, device.id(), null)) {
+                if (!signalMessage("invite", viewing.id, device.id(), TaoApi.json("videoPreset", "standard"))) {
                     endViewing("未能发送连接请求，请刷新设备", false);
                 } else viewing.arm(60_000, "对方未在有效期内确认，请重新连接");
             } catch (RuntimeException error) { endViewing("无法初始化远程桌面，请重新连接", true); }
@@ -498,8 +543,43 @@ public final class MainActivity extends Activity {
         final TextView shortcutsButton;
         DesktopRtc rtc;
         Runnable timeout;
+        boolean established, recovering, connected, mediaDisconnected;
+        String resumeToken;
+        int attempt;
+        final List<JSONObject> queuedIce = new ArrayList<>();
+        final Runnable reconnect = this::retrySignal;
+        final Runnable recoveryDeadline = () -> {
+            if (viewing == this && recovering) endViewing("信令未能在一分钟内恢复，请重新连接", false);
+        };
+        final Runnable restart = () -> {
+            if (viewing == this && !connected && !recovering && rtc != null) rtc.restartIce();
+        };
+
+        void scheduleRestart() {
+            ui.removeCallbacks(restart);
+            ui.postDelayed(restart, 2000);
+        }
+
+        void retrySignal() {
+            if (viewing != this || !recovering || destroyed || signal != null) return;
+            if (busy) ui.postDelayed(reconnect, 250);
+            else startSignal();
+        }
+
+        void recoverSignal() {
+            if (!recovering) {
+                releaseInput();
+                recovering = true;
+                updateControls();
+                ui.postDelayed(recoveryDeadline, 60_000);
+            }
+            resumeToken = null;
+            displayStatus("信令中断，正在验证原会话…");
+            ui.removeCallbacks(reconnect);
+            ui.postDelayed(reconnect, 1000L << Math.min(3, attempt++));
+        }
         RemoteSurface.Mode mode = RemoteSurface.Mode.TOUCH;
-        boolean accepted, controlAllowed, channelOpen, remoteLocked, connected, videoReady;
+        boolean accepted, controlAllowed, channelOpen, remoteLocked, videoReady;
 
         Viewing(TaoApi.Peer device, List<PeerConnection.IceServer> ice) {
             this.device = device;
@@ -563,7 +643,7 @@ public final class MainActivity extends Activity {
         void displayStatus(String value) { sessionStatus.setText(value); }
 
         boolean inputAllowed() {
-            return connected && channelOpen && controlAllowed && !remoteLocked && videoReady
+            return !recovering && connected && channelOpen && controlAllowed && !remoteLocked && videoReady
                     && mode != RemoteSurface.Mode.VIEW;
         }
 
@@ -573,6 +653,8 @@ public final class MainActivity extends Activity {
             shortcutsButton.setEnabled(inputAllowed());
             keyboardButton.setAlpha(inputAllowed() ? 1 : .4f);
             shortcutsButton.setAlpha(inputAllowed() ? 1 : .4f);
+            if (recovering) { displayStatus("正在恢复原会话…"); return; }
+            if (mediaDisconnected) { displayStatus("网络不稳定，正在等待恢复…"); return; }
             if (!connected) return;
             if (!videoReady) displayStatus("已连接 · 等待第一帧");
             else if (remoteLocked) displayStatus("Mac 已锁屏 · 仅观看");
@@ -663,6 +745,10 @@ public final class MainActivity extends Activity {
         }
 
         @Override public void signal(String type, JSONObject payload) {
+            if (recovering && type.equals("candidate")) {
+                if (queuedIce.size() < 256) queuedIce.add(payload);
+                return;
+            }
             if (viewing == this && !signalMessage(type, id, device.id(), payload)) failed("未能发送桌面信令");
         }
 
@@ -670,16 +756,23 @@ public final class MainActivity extends Activity {
             if (viewing != this) return;
             switch (state) {
                 case CONNECTED -> {
-                    connected = true;
+                    if (connected) return;
+                    ui.removeCallbacks(restart);
+                    mediaDisconnected = false;
+                    established = connected = true;
                     arm(20_000, "已连接，但未收到画面或控制通道");
                     updateControls();
                 }
                 case DISCONNECTED -> {
+                    if (mediaDisconnected) return;
+                    mediaDisconnected = true;
                     releaseInput();
-                    connected = false;
+                    connected = videoReady = false;
+                    surface.awaitNextFrame();
+                    if (established && !recovering) scheduleRestart();
                     updateControls();
                     displayStatus("网络不稳定，正在等待恢复…");
-                    arm(12_000, "画面连接已断开，请重新连接");
+                    arm(18_000, "画面连接已断开，请重新连接");
                 }
                 case FAILED, CLOSED -> failed("画面连接已断开，请重新连接");
                 default -> { }
@@ -706,6 +799,9 @@ public final class MainActivity extends Activity {
         }
 
         void close() {
+            ui.removeCallbacks(reconnect);
+            ui.removeCallbacks(recoveryDeadline);
+            ui.removeCallbacks(restart);
             disarm();
             if (rtc != null) rtc.close();
             surface.release();
