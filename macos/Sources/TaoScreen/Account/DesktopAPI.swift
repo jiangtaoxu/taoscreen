@@ -200,6 +200,7 @@ actor DesktopAPI {
         guard var components = URLComponents(url: server, resolvingAgainstBaseURL: false) else { throw CloudError(L10n.text("服务地址无效。")) }
         components.scheme = components.scheme == "https" ? "wss" : "ws"
         components.path = path
+        if path == "/v1/desktop/signal" { components.queryItems = [URLQueryItem(name: "presence", value: "1")] }
         guard let url = components.url else { throw CloudError(L10n.text("服务地址无效。")) }
         var request = URLRequest(url: url)
         request.setValue(L10n.language.rawValue, forHTTPHeaderField: "Accept-Language")

@@ -49,6 +49,7 @@ final class DesktopRTC: NSObject {
         if let h264 = RTCDefaultVideoEncoderFactory.supportedCodecs().first(where: { $0.name == "H264" }) { encoder.preferredCodec = h264 }
         return RTCPeerConnectionFactory(encoderFactory: encoder, decoderFactory: decoder)
     }()
+    static func makeSource() -> RTCVideoSource { factory.videoSource(forScreenCast: true) }
     let source: RTCVideoSource
     private var connection: RTCPeerConnection!
     private var videoSender: RTCRtpSender?
@@ -91,13 +92,16 @@ final class DesktopRTC: NSObject {
     var onPortState: ((Bool) -> Void)?
     var onState: ((RTCPeerConnectionState) -> Void)?
     var onRoute: ((String) -> Void)?
+    var onVideoSample: ((DesktopVideoSample?) -> Void)?
     var onLatency: ((Double?) -> Void)?
     var onConnectionAddresses: ((DesktopConnectionAddresses) -> Void)?
     var onSecurity: ((DesktopRemoteSecurityMessage) -> Void)?
 
-    init(configuration: DesktopConfiguration, host: Bool, purpose: Purpose = .desktop) throws {
+    init(configuration: DesktopConfiguration, host: Bool, purpose: Purpose = .desktop,
+         initialPreset: DesktopVideoPreset = .ultra, source: RTCVideoSource? = nil) throws {
+        videoPreset = initialPreset
         self.purpose = purpose
-        source = Self.factory.videoSource(forScreenCast: true)
+        self.source = source ?? Self.makeSource()
         super.init()
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
@@ -109,7 +113,7 @@ final class DesktopRTC: NSObject {
             let transceiver = RTCRtpTransceiverInit()
             transceiver.direction = host ? .sendOnly : .recvOnly
             if host {
-                let track = Self.factory.videoTrack(with: source, trackId: "desktop")
+                let track = Self.factory.videoTrack(with: self.source, trackId: "desktop")
                 videoSender = peer.add(track, streamIds: ["desktop"])
             } else { _ = peer.addTransceiver(of: .video, init: transceiver) }
         }
@@ -132,9 +136,11 @@ final class DesktopRTC: NSObject {
         }
     }
 
-    func makeDescription(offer: Bool) async throws -> String {
+    var canRestart: Bool { !closed && connection.signalingState == .stable }
+    func makeDescription(offer: Bool, restarting: Bool = false) async throws -> String {
         guard !closed else { throw CancellationError() }
-        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        if restarting { remoteSet = false }
+        let constraints = RTCMediaConstraints(mandatoryConstraints: restarting ? ["IceRestart": "true"] : nil, optionalConstraints: nil)
         let description: RTCSessionDescription = try await withCheckedThrowingContinuation { continuation in
             let callback: @Sendable (RTCSessionDescription?, Error?) -> Void = { value, error in
                 if let error { continuation.resume(throwing: error) }
@@ -354,6 +360,7 @@ final class DesktopRTC: NSObject {
                         guard let self, !self.closed, self.statisticsGeneration == token else { return }
                         let statistics = report.statistics.mapValues { ($0.type, $0.values) }
                         self.onLatency?(DesktopLatency.milliseconds(statistics: statistics))
+                        self.onVideoSample?(DesktopVideoSample.read(statistics))
                         self.onConnectionAddresses?(DesktopConnectionAddresses.selected(statistics: statistics))
                     }
                 }
@@ -366,6 +373,7 @@ final class DesktopRTC: NSObject {
         statisticsTask?.cancel(); statisticsTask = nil
         statisticsGeneration = UUID()
         onLatency?(nil)
+        onVideoSample?(nil)
         onConnectionAddresses?(DesktopConnectionAddresses())
     }
 }
@@ -582,5 +590,18 @@ final class DesktopMessageInbox: @unchecked Sendable {
     func close() {
         lock.lock(); defer { lock.unlock() }
         stopped = true; pending.removeAll(); bytes = 0
+    }
+}
+
+/// 每次显示或媒体重连后只报告一次真实解码帧，不能把收到 track 当成收到画面。
+final class DesktopFrameProbe: NSObject, RTCVideoRenderer {
+    private let lock = NSLock()
+    private var callback: (() -> Void)?
+    init(_ callback: @escaping () -> Void) { self.callback = callback }
+    func setSize(_ size: CGSize) {}
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame, frame.width > 0, frame.height > 0 else { return }
+        let notify = lock.withLock { let notify = callback; callback = nil; return notify }
+        notify?()
     }
 }

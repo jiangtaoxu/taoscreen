@@ -4,7 +4,7 @@ English · [简体中文](user-guide.md) · [Project README](../README.en.md) ·
 
 - [Install and grant permissions](#install-and-grant-permissions)
 - [Direct Connect](#direct-connect)
-- [Account Connect](#account-connect)
+- [Account Devices](#account-devices)
 - [Remote session controls](#remote-session-controls)
 - [Troubleshooting](#troubleshooting)
 
@@ -33,7 +33,7 @@ Direct Connect is the default tab. It works between Macs on the same LAN or priv
 1. On the host Mac, turn on **Allow Temporary Connections**. TaoScreen shows a temporary password and available LAN and Tailscale addresses.
 2. On the other Mac, select an available device under **Tailscale Macs** or **Nearby LAN Devices**, or enter the host's Tailscale IP, MagicDNS hostname, or LAN address manually.
 3. Enter the six-character temporary password and click **Connect**. The host must approve the request and choose what to share. The temporary listener uses TCP `45871`.
-4. The host can copy its address and password. Advanced users can still use a compatible `TS1-` connection code.
+4. Select a share address on the host and copy its address and password together. On the viewer, click **Paste Connection Details**. Verify the destination before connecting. A conflicting address requires confirmation. Advanced users can still use a compatible `TS1-` connection code.
 
 For Tailscale connections, connect both Macs to a tailnet that permits communication between them. Bonjour discovery applies to the LAN. If Tailscale detection is unavailable, enter a known address manually.
 
@@ -46,9 +46,9 @@ On the host Mac, use the **Tailscale Unattended Access** card. Both options requ
 
 Unattended direct sessions support screen sharing and any authorized keyboard, mouse, or system audio access. Confirmed direct sessions also support clipboard sync and file transfer. A sleeping or signed-out Mac cannot accept an unattended connection. A locked Mac can still accept authorized connections while its user session and network remain active.
 
-## Account Connect
+## Account Devices
 
-1. Open **Account Connect**. The official download uses TaoScreen's official service by default. Click **Sign in with Google** or **Sign in with GitHub** and complete authorization in the browser.
+1. Open **Account Devices**. The official download uses TaoScreen's official service by default. Click **Sign in with Google** or **Sign in with GitHub** and complete authorization in the browser.
 2. To use a self-hosted instance, sign out, open the gear menu, choose **Custom Server**, enter the instance's HTTPS root URL, and save. Use `http://127.0.0.1:28080` only for development on the same Mac as the server.
 3. TaoScreen checks which sign-in methods the server enables. An enabled Google or GitHub button appears on the main sign-in page. When email/password access is enabled, select **Sign in with Email and Password** in the gear menu.
 4. Use the same TaoScreen account on the same server on both Macs. Turn on **Enable Remote Desktop** on both. Under **Devices on this Account**, click **Connect** next to the host.
@@ -64,6 +64,10 @@ For multiple sessions, switch tabs in the remote window. Closing the viewer wind
 ## Remote session controls
 
 ### Display, input, and audio
+
+Choose **Automatic Quality** to adjust resolution using sustained network and decode measurements and the viewer window size. Choose a manual preset to stop automatic adjustments. Move the pointer to the top of the full-screen window to reveal the toolbar. Hover over the latency indicator to inspect the media path and received video statistics.
+
+Input waits for the first video frame and control channel. After a temporary interruption, signaling recovery verifies the existing session for up to 60 seconds. The separate media recovery deadline is 18 seconds.
 
 Use the session settings to switch among the five quality presets without reconnecting:
 
@@ -93,7 +97,7 @@ In account mode, an authorized viewer can use the **Security** settings to save 
 
 ### Standalone TCP and UDP forwarding
 
-In Account Connect, open **Port Forwarding** and choose a device. The peer must enable its port service and authorize access. Add a rule with a name, listening port, destination host, and destination port. Choose TCP or UDP and the forwarding direction in the advanced settings when needed.
+In Account Devices, open **Port Forwarding** and choose a device. The peer must enable its port service and authorize access. Add a rule with a name, listening port, destination host, and destination port. Choose TCP or UDP and the forwarding direction in the advanced settings when needed.
 
 The listener binds to local loopback by default. Share it on the LAN only when other machines need access. A remote desktop session is optional. A conflict on the designated port leaves the rule stopped so you can choose another port.
 

@@ -4,6 +4,90 @@ import Testing
 @testable import TaoScreen
 
 struct DesktopConnectionInfoTests {
+    @Test func verifiedSenderNameCapabilityAndInviteHaveDifferentTypes() throws {
+        let hello = try JSONDecoder().decode(DesktopSignal.self, from: Data(
+            #"{"type":"hello","payload":{"sender_name":true,"presence":true}}"#.utf8))
+        #expect(hello.payload?.verifiedSenderNames == true)
+        #expect(hello.payload?.presence == true)
+        let invite = try JSONDecoder().decode(DesktopSignal.self, from: Data(
+            #"{"type":"invite","sender_name":"Studio","payload":{"videoPreset":"high"}}"#.utf8))
+        #expect(invite.senderName == "Studio" && invite.payload?.videoPreset == "high")
+    }
+
+    @Test func controllerOnlyAndLegacyDevicesRemainDistinct() throws {
+        let id = UUID()
+        func decode(_ role: String) throws -> DesktopPeer {
+            try JSONDecoder().decode(DesktopPeer.self, from: Data("""
+            {"id":"\(id)","name":"Phone"\(role)}
+            """.utf8))
+        }
+        #expect(try decode(",\"can_host\":false").canHost == false)
+        #expect(try decode(",\"can_host\":true").canHost == true)
+        #expect(try decode("").canHost == nil)
+    }
+
+    @Test @MainActor func transportAloneCannotEnableControl() throws {
+        let center = DesktopCenter()
+        defer { center.shutdown() }
+        let viewer = center.prepareViewer(for: .init(id: UUID(), name: "Mac"))
+        let id = try #require(viewer.sessionID)
+        viewer.setViewerPresented(true)
+        viewer.receiveRTCState(.connected, id: id)
+        #expect(viewer.connected && !viewer.frameReady && !viewer.acceptsViewerInput)
+        #expect(viewer.connectionStage == L10n.text("等待第一帧画面"))
+        viewer.receiveRTCState(.disconnected, id: id)
+        #expect(viewer.connectionStage == L10n.text("连接恢复中"))
+        viewer.setViewerPresented(false)
+        viewer.receiveRTCState(.connected, id: id)
+        #expect(!viewer.acceptsViewerInput)
+    }
+
+    @Test @MainActor func restartChangesIceCredentialsOnExistingConnection() async throws {
+        let config = DesktopConfiguration(iceServers: [], relayAvailable: false)
+        let host = try DesktopRTC(configuration: config, host: true)
+        let viewer = try DesktopRTC(configuration: config, host: false)
+        defer { host.close(); viewer.close() }
+        func negotiate(_ restart: Bool) async throws -> String {
+            let offer = try await viewer.makeDescription(offer: true, restarting: restart)
+            try await host.setRemote(offer, offer: true)
+            try await viewer.setRemote(host.makeDescription(offer: false), offer: false)
+            return try #require(offer.split(whereSeparator: \.isNewline).first { $0.hasPrefix("a=ice-ufrag:") }.map(String.init))
+        }
+        let initial = try await negotiate(false)
+        #expect(viewer.canRestart)
+        let restarted = try await negotiate(true)
+        #expect(initial != restarted)
+    }
+
+    @Test func statisticsUseDeltasAndQualityDoesNotOscillate() {
+        var metrics = DesktopVideoMetrics()
+        var sample = DesktopVideoSample(stream: "one", time: 1, bytes: 100, received: 50, lost: 0,
+                                        decoded: 20, decodeTime: 0.1, jitter: 0.01)
+        metrics.update(sample)
+        #expect(metrics.loss == nil && metrics.mbps == nil)
+        sample.time = 3; sample.bytes = 1_000_100; sample.received = 145; sample.lost = 5
+        sample.decoded = 40; sample.decodeTime = 0.2
+        metrics.update(sample)
+        #expect(metrics.loss == 0.05 && metrics.mbps == 4 && metrics.decodeMS == 5)
+        var policy = DesktopAdaptiveQuality()
+        for _ in 0..<2 {
+            #expect(policy.target(current: .high, metrics: metrics, rtt: 30, longEdge: 3840) == nil)
+        }
+        #expect(policy.target(current: .high, metrics: metrics, rtt: 30, longEdge: 3840) == .standard)
+        metrics.loss = 0
+        for _ in 0..<9 {
+            #expect(policy.target(current: .standard, metrics: metrics, rtt: 30, longEdge: 3840) == nil)
+        }
+        #expect(policy.target(current: .standard, metrics: metrics, rtt: 30, longEdge: 3840) == .high)
+        metrics.sample?.availableBps = 1_000_000
+        for _ in 0..<2 {
+            #expect(policy.target(current: .high, metrics: metrics, rtt: 20, longEdge: 3840) == nil)
+        }
+        #expect(policy.target(current: .high, metrics: metrics, rtt: 20, longEdge: 3840) == .standard)
+        sample.stream = "two"; metrics.update(sample)
+        #expect(metrics.loss == nil && metrics.decodeMS == nil)
+    }
+
     @Test func addressesUseOnlySelectedPairAndKeepEndpointRoles() {
         var statistics: [String: (type: String, values: [String: NSObject])] = [
             "transport": ("transport", ["selectedCandidatePairId": "active" as NSString]),

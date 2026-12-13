@@ -42,6 +42,28 @@ final class DesktopCenter: ObservableObject, Identifiable {
     @Published private(set) var status = L10n.text("未开启")
     @Published private(set) var peers: [DesktopPeer] = []
     @Published private(set) var peerRefreshFailed = false
+
+    // 备注与收藏只用于本机设备列表。授权对话框始终显示服务端认证的原名。
+    private func deviceKey(_ id: UUID) -> String? {
+        settingsAccountID.map { "taoscreen.device.\($0).\(id.uuidString)" }
+    }
+    func alias(_ id: UUID) -> String? {
+        guard let key = deviceKey(id) else { return nil }
+        return viewerDefaults.string(forKey: key + ".alias")
+    }
+    func isFavorite(_ id: UUID) -> Bool {
+        guard let key = deviceKey(id) else { return false }
+        return viewerDefaults.bool(forKey: key + ".favorite")
+    }
+    func updateDevice(_ id: UUID, account: String?, alias: String? = nil, favorite: Bool? = nil) {
+        guard account == settingsAccountID, let key = deviceKey(id) else { return }
+        objectWillChange.send()
+        if let favorite { viewerDefaults.set(favorite, forKey: key + ".favorite") }
+        if let alias {
+            let name = String(alias.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+            viewerDefaults.set(name.isEmpty ? nil : name, forKey: key + ".alias")
+        }
+    }
     @Published private(set) var invitation: DesktopInvitation?
     @Published private(set) var peer: DesktopPeer?
     @Published private(set) var isHost = false
@@ -84,6 +106,38 @@ final class DesktopCenter: ObservableObject, Identifiable {
     @Published private(set) var video: RTCVideoTrack?
     @Published private(set) var route = L10n.text("正在协商")
     @Published private(set) var connected = false
+    @Published private(set) var frameReady = false
+    @Published private(set) var controlReady = false
+    @Published private(set) var videoMetrics = DesktopVideoMetrics()
+    @Published private(set) var latencyHistory: [Double] = []
+    @Published private(set) var automaticQuality = false
+    @Published private(set) var mediaPath: String?
+    private var adaptive = DesktopAdaptiveQuality()
+    private var frameProbe: DesktopFrameProbe?
+    private var frameGeneration = UUID()
+    private var readinessTimeout: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
+    private var restartSent = false
+    private var configurationTask: Task<DesktopConfiguration, Error>?
+    private var supportsPresence = false
+    private var verifiedSenderNames = false
+    private var refreshGeneration = UUID()
+    private var presenceUpdate: Task<Void, Never>?
+    private var startedConnecting = ProcessInfo.processInfo.systemUptime
+    var connectionStage: String? {
+        if signalRecovering { return L10n.text("信令恢复中") }
+        guard connected else { return sessionEstablished ? L10n.text("连接恢复中") : route }
+        if !isHost && !frameReady {
+            return viewerPresented ? L10n.text("等待第一帧画面") : L10n.text("画面已暂停")
+        }
+        if controlAllowed && !controlReady { return L10n.text("正在准备控制通道") }
+        return nil
+    }
+
+    private func recordPhase(_ name: String) {
+        let ms = Int((ProcessInfo.processInfo.systemUptime - startedConnecting) * 1000)
+        DesktopSessionLog.record("desktop-stage=\(name) elapsed-ms=\(ms)")
+    }
     @Published private(set) var connectionTiming = DesktopConnectionTiming()
     @Published private(set) var relayAvailable = false
     @Published private(set) var unattended = DesktopUnattendedSettings()
@@ -114,7 +168,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
     @Published private(set) var remoteShortcutsActive = false
     private var viewerPresented = false
     var acceptsViewerInput: Bool {
-        connected && controlAllowed && viewerControlEnabled && viewerWindowActive && coordinator?.selectedViewerID == id
+        connected && frameReady && controlReady && !signalRecovering && controlAllowed && viewerControlEnabled && viewerWindowActive && coordinator?.selectedViewerID == id
     }
     @Published var cursorMode = DesktopCursorMode.local {
         didSet {
@@ -387,8 +441,8 @@ final class DesktopCenter: ObservableObject, Identifiable {
         for viewer in viewerSessions { viewer.sendInput(.init(kind: "release")) }
     }
 
-    private func makeCapture(id: UUID, rtc: DesktopRTC) -> DesktopCapture {
-        let capture = DesktopCapture(source: rtc.source)
+    private func makeCapture(id: UUID, source: RTCVideoSource) -> DesktopCapture {
+        let capture = DesktopCapture(source: source)
         capture.audio = { [weak self, weak capture] data in
             guard let self, let capture, self.sessionID == id, self.capture === capture else { return }
             self.rtc?.sendAudio(data)
@@ -429,7 +483,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 try self.checkVirtualDisplay()
                 try self.displayActivity.start()
                 try self.preparePrivacyCurtain()
-                let capture = self.makeCapture(id: id, rtc: rtc)
+                let capture = self.makeCapture(id: id, source: rtc.source)
                 self.capture = capture
                 try await capture.start(displayID: self.input.displayID, sound: self.audioAllowed,
                                         showsCursor: self.hostCursorVisible, excludingWindowIDs: self.privacyCurtain.windowIDs,
@@ -553,7 +607,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                         while !Task.isCancelled {
                             guard let self, let socket, self.generation == token, self.socket === socket else { return }
                             await self.refresh()
-                            try? await Task.sleep(for: .seconds(10))
+                            try? await Task.sleep(for: .seconds(self.supportsPresence ? 60 : 10))
                         }
                     }
                     while !Task.isCancelled, self.generation == token, self.socket === socket {
@@ -615,7 +669,11 @@ final class DesktopCenter: ObservableObject, Identifiable {
         guard supportsSignalResume, sessionID != nil, sessionEstablished, rtc != nil else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         guard signalRecovery.begin(now: now) else { return false }
+        if !isHost { sendInput(.init(kind: "release")) }
+        readinessTimeout?.cancel(); readinessTimeout = nil
+        input.releaseAll()
         signalRecovering = true
+        clipboard?.refresh()
         if signalRecoveryTask == nil {
             let id = sessionID, recoveryToken = signalRecovery.token
             let remaining = max(0, (signalRecovery.deadline ?? now) - now)
@@ -632,13 +690,15 @@ final class DesktopCenter: ObservableObject, Identifiable {
 
     func refresh() async {
         guard enabled, !sessionSuspended, let socket, let api = cloud?.peerClient else { return }
+        let request = UUID()
+        refreshGeneration = request
         do {
             let peers = try await api.desktopPeers()
-            guard self.socket === socket, !Task.isCancelled else { return }
+            guard self.socket === socket, refreshGeneration == request, !Task.isCancelled else { return }
             peerRefreshFailed = false
             self.peers = peers
         } catch {
-            guard self.socket === socket, !Task.isCancelled else { return }
+            guard self.socket === socket, refreshGeneration == request, !Task.isCancelled else { return }
             // 会话单独保留；不能继续把旧设备列表显示为在线。
             peers = []
             peerRefreshFailed = true
@@ -647,12 +707,14 @@ final class DesktopCenter: ObservableObject, Identifiable {
     }
 
     func connect(to peer: DesktopPeer) {
-        guard coordinator == nil, online, invitation == nil, peers.contains(where: { $0.id == peer.id }) else { return }
+        guard coordinator == nil, online, invitation == nil, peers.contains(where: { $0.id == peer.id && $0.canHost != false }) else { return }
         if let existing = viewer(for: peer.id) { showDesktopWindow(sessionID: existing.id); return }
         let viewer = prepareViewer(for: peer)
         showDesktopWindow(sessionID: viewer.id)
         guard let connectionID = viewer.sessionID else { return }
-        viewer.send(.init(type: "invite", id: connectionID, to: peer.id))
+        viewer.prepareConfiguration()
+        viewer.send(.init(type: "invite", id: connectionID, to: peer.id,
+                          payload: .init(videoPreset: viewer.videoSelection.preference.rawValue)))
         viewer.armTimeout(connectionID, seconds: 60, message: L10n.text("对方未在一分钟内响应连接请求。"))
     }
 
@@ -664,7 +726,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         viewer.coordinator = self; viewer.cloud = cloud; viewer.accountID = accountID ?? cloud?.account?.id
         viewer.online = online; viewer.supportsSignalResume = supportsSignalResume
         viewer.supportsSessionKeepalive = supportsSessionKeepalive
-        viewer.sessionID = sessionID; viewer.peer = peer; viewer.route = L10n.text("正在请求连接")
+        viewer.sessionID = sessionID; viewer.peer = peer; viewer.route = L10n.text("等待对方确认")
         viewer.restoreViewerPreferences()
         viewerSessions.append(viewer)
         return viewer
@@ -693,6 +755,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         } else {
             let viewer = prepareViewer(for: peer, sessionID: id)
             viewer.unattendedSession = trusted
+            if trusted { viewer.route = L10n.text("正在准备共享") }
             if showWindow { showDesktopWindow(sessionID: viewer.id) }
             viewer.armTimeout(id, seconds: 60, message: trusted ? L10n.text("对方未能启动无人值守共享。") : L10n.text("对方未在一分钟内确认免登录连接。"))
         }
@@ -751,6 +814,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         muted = preferences.muted
         cursorMode = preferences.cursorMode
         localInputEnabled = preferences.localInputEnabled ?? true
+        automaticQuality = preferences.automaticQuality == true
         videoSelection.preference = preferences.videoPreset ?? .ultra
         remoteSecurity.preference = preferences.lockRemoteOnDisconnect == true
         refreshRemotePasswordAvailability()
@@ -764,7 +828,8 @@ final class DesktopCenter: ObservableObject, Identifiable {
                                  clipboardEnabled: clipboardEnabled, muted: muted, cursorMode: cursorMode,
                                  localInputEnabled: localInputEnabled ? nil : false,
                                  videoPreset: videoSelection.preference == .ultra ? nil : videoSelection.preference,
-                                 lockRemoteOnDisconnect: remoteSecurity.preference ? true : nil)
+                                 lockRemoteOnDisconnect: remoteSecurity.preference ? true : nil,
+                                 automaticQuality: automaticQuality ? true : nil)
             .save(accountID: accountID, peerID: peer.id, defaults: viewerDefaults)
     }
 
@@ -807,7 +872,9 @@ final class DesktopCenter: ObservableObject, Identifiable {
         sessionID = id; peer = invitation.peer; self.invitation = nil; isHost = true
         unattendedSession = unattended
         controlAllowed = control; audioAllowed = audio; route = L10n.text("正在准备共享"); message = nil
-        hostVideoPreset = .ultra
+        startedConnecting = ProcessInfo.processInfo.systemUptime
+        hostVideoPreset = invitation.videoPreset ?? .ultra
+        prepareConfiguration()
         privacyRequested = privacyLibrary.settings.automatic
         privacyChanging = privacyRequested
         armTimeout(id, seconds: 45, message: L10n.text("桌面连接超时。"))
@@ -832,14 +899,17 @@ final class DesktopCenter: ObservableObject, Identifiable {
             input.displayID = displayID; input.enabled = control
             try preparePrivacyCurtain()
             captureRecovery = DesktopCaptureRecovery()
-            try await prepareRTC(id: id, host: true)
-            guard sessionID == id, let rtc else { return }
+            // 只在授权且隐私屏就绪后启动采集，与短期 ICE 配置请求并行。
             try checkVirtualDisplay()
-            let capture = makeCapture(id: id, rtc: rtc)
+            let source = DesktopRTC.makeSource()
+            let capture = makeCapture(id: id, source: source)
             self.capture = capture
             try await capture.start(displayID: displayID, sound: audio, excludingWindowIDs: privacyCurtain.windowIDs,
                                     preset: hostVideoPreset)
             guard sessionID == id else { await capture.stop(); return }
+            recordPhase("capture")
+            try await prepareRTC(id: id, host: true, source: source)
+            guard sessionID == id else { return }
             try checkVirtualDisplay()
             privacyActive = privacyRequested && !localSession.locked
             privacyChanging = false
@@ -871,17 +941,22 @@ final class DesktopCenter: ObservableObject, Identifiable {
         disconnect(reason, notify: false)
     }
 
-    private func prepareRTC(id: UUID, host: Bool) async throws {
+    private func prepareConfiguration() {
+        guard !isDirect, let api = cloud?.peerClient else { return }
+        configurationTask = Task { try await api.desktopConfiguration() }
+    }
+
+    private func prepareRTC(id: UUID, host: Bool, source: RTCVideoSource? = nil) async throws {
         let config: DesktopConfiguration
         if isDirect {
             config = .init(iceServers: [], relayAvailable: false)
         } else {
-            guard let api = cloud?.peerClient else { throw CloudError(L10n.text("请重新登录。")) }
-            // 每个账号会话重新获取短期 TURN 凭据。
-            config = try await api.desktopConfiguration()
+            guard let task = configurationTask else { throw CloudError(L10n.text("请重新登录。")) }
+            config = try await task.value
+            if sessionID == id { configurationTask = nil }
         }
         guard sessionID == id else { throw CancellationError() }
-        let rtc = try DesktopRTC(configuration: config, host: host)
+        let rtc = try DesktopRTC(configuration: config, host: host, initialPreset: hostVideoPreset, source: source)
         self.rtc = rtc
         let files = DesktopFileTransfer(host: host,
             root: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("TaoScreen", isDirectory: true),
@@ -944,10 +1019,13 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
         rtc.onVideo = { [weak self] track in
             guard let self, self.sessionID == id, !host else { return }
+            self.resetFrame()
             track.isEnabled = self.viewerPresented; self.video = track
+            self.observeFrame()
         }
         rtc.onInput = { [weak self] value in
-            guard let self, self.sessionID == id, host, self.localSessionAvailable else { return }
+            guard let self, self.sessionID == id, host, self.localSessionAvailable,
+                  self.connected, !self.signalRecovering else { return }
             // The native drag owns mouse state until its completion callback.
             // Pointer motion from the viewer must not move that drag elsewhere.
             if self.dropDelivery.isDelivering {
@@ -994,6 +1072,9 @@ final class DesktopCenter: ObservableObject, Identifiable {
         }
         rtc.onControlOpen = { [weak self, weak rtc] in
             guard let self, self.sessionID == id else { return }
+            self.controlReady = true
+            self.recordPhase("control")
+            self.updateReadiness()
             if !self.restrictedDirectSession { self.clipboard?.open() }
             guard host else { return }
             self.sendHostSessionStatus()
@@ -1055,11 +1136,24 @@ final class DesktopCenter: ObservableObject, Identifiable {
             self.playback.play(data)
         }
         rtc.onLatency = { [weak self] value in
-            guard self?.sessionID == id else { return }; self?.latencyMilliseconds = value
+            guard let self, self.sessionID == id else { return }
+            self.latencyMilliseconds = value
+            if let value {
+                self.latencyHistory.append(value)
+                if self.latencyHistory.count > 30 { self.latencyHistory.removeFirst() }
+            }
+        }
+        if !host {
+            rtc.onVideoSample = { [weak self] sample in
+                guard let self, self.sessionID == id else { return }
+                self.videoMetrics.update(sample)
+                self.adaptQuality()
+            }
         }
         rtc.onConnectionAddresses = { [weak self] value in self?.receiveConnectionAddresses(value, id: id) }
         rtc.onRoute = { [weak self] route in
             guard let self, self.sessionID == id else { return }
+            self.mediaPath = route
             if self.restrictedDirectSession { self.route = L10n.text("Tailscale 无人值守") }
             else { self.route = self.isDirect ? L10n.text("免登录直连") : route }
         }
@@ -1071,6 +1165,66 @@ final class DesktopCenter: ObservableObject, Identifiable {
     func receiveConnectionAddresses(_ value: DesktopConnectionAddresses, id: UUID) {
         guard sessionID == id else { return }
         connectionAddresses = connected ? value : DesktopConnectionAddresses()
+        if connected, let local = value.local, let remote = value.remote {
+            mediaPath = local.relayed || remote.relayed ? L10n.text("服务器中继") : L10n.text("设备直连")
+        }
+    }
+
+    private func resetFrame() {
+        frameGeneration = UUID()
+        if let frameProbe { video?.remove(frameProbe) }
+        frameProbe = nil
+        frameReady = false
+        readinessTimeout?.cancel(); readinessTimeout = nil
+    }
+
+    private func observeFrame() {
+        guard viewerPresented, connected, !isHost, !frameReady, frameProbe == nil, let video else { return }
+        let token = frameGeneration
+        let probe = DesktopFrameProbe { [weak self] in
+            Task { @MainActor in
+                guard let self, self.frameGeneration == token, let probe = self.frameProbe else { return }
+                self.video?.remove(probe)
+                self.frameProbe = nil
+                self.frameReady = true
+                self.recordPhase("frame")
+                self.updateReadiness()
+                self.clipboard?.refresh()
+            }
+        }
+        frameProbe = probe
+        video.add(probe)
+        updateReadiness()
+    }
+
+    private func updateReadiness() {
+        readinessTimeout?.cancel(); readinessTimeout = nil
+        guard !isHost, connected, !signalRecovering, viewerPresented, let id = sessionID,
+              !frameReady || (controlAllowed && !controlReady) else { return }
+        readinessTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            guard let self, self.sessionID == id, self.viewerPresented, self.connected else { return }
+            self.disconnect(self.frameReady ? L10n.text("控制通道未就绪，请重新连接。")
+                             : L10n.text("已建立连接，但未收到画面，请检查被控端屏幕采集。"))
+        }
+    }
+
+    private func scheduleRestart(_ id: UUID) {
+        guard !isHost, sessionEstablished, !restartSent, !signalRecovering else { return }
+        restartTask?.cancel()
+        restartTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.sessionID == id, !self.connected, !self.signalRecovering,
+                  self.online, let rtc = self.rtc, rtc.canRestart else { return }
+            self.restartSent = true
+            do {
+                let sdp = try await rtc.makeDescription(offer: true, restarting: true)
+                guard self.sessionID == id, !self.signalRecovering else { return }
+                self.send(.init(type: "offer", id: id, to: self.peer?.id, payload: .init(sdp: sdp, iceRestart: true)))
+            } catch {
+                if self.sessionID == id { self.disconnect(L10n.text("媒体连接恢复失败，请重新连接。")) }
+            }
+        }
     }
 
     func receiveRTCState(_ state: RTCPeerConnectionState, id: UUID) {
@@ -1078,22 +1232,30 @@ final class DesktopCenter: ObservableObject, Identifiable {
         switch state {
         case .connected:
             let reconnecting = sessionEstablished && !connected
+            if connected { return }
+            restartTask?.cancel(); restartSent = false
+            recordPhase("rtc")
             self.connectionTiming.start()
-            self.connected = true; self.timeout?.cancel(); self.disconnectTimeout?.cancel()
+            self.connected = true; self.timeout?.cancel(); self.disconnectTimeout?.cancel(); self.disconnectTimeout = nil
             self.clipboard?.refresh()
             self.sessionEstablished = true
             if isHost { sendHostSessionStatus(); refreshFileReturn() }
             if isHost, reconnecting { refreshPrivacy() }
-            if !isHost { applyInitialVideoPreference() }
+            if !isHost { observeFrame(); updateReadiness(); applyInitialVideoPreference() }
         case .failed, .closed: self.disconnect(L10n.text("远程桌面连接已结束。"))
         case .disconnected:
+            guard disconnectTimeout == nil else { return }
+            if !isHost { sendInput(.init(kind: "release")) }
             self.input.releaseAll(); self.connected = false
+            resetFrame()
+            mediaPath = nil
+            scheduleRestart(id)
             if isHost { refreshFileReturn() }
             connectionAddresses = DesktopConnectionAddresses(); latencyMilliseconds = nil
             self.clipboard?.refresh()
             self.disconnectTimeout?.cancel()
             self.disconnectTimeout = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(18))
                 guard !Task.isCancelled, self?.sessionID == id else { return }
                 self?.disconnect(L10n.text("网络连接中断，请重新连接。"))
             }
@@ -1115,6 +1277,8 @@ final class DesktopCenter: ObservableObject, Identifiable {
             for viewer in viewerSessions { await viewer.receive(signal) }
             guard generation == token, !sessionSuspended else { return }
             online = true
+            supportsPresence = signal.payload?.presence == true
+            verifiedSenderNames = signal.payload?.verifiedSenderNames == true
             supportsSignalResume = signal.payload?.resume == true
             supportsSessionKeepalive = signal.payload?.keepalive == true
             if signalRecovery.isRecovering, let id = sessionID, let peer {
@@ -1126,6 +1290,15 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 status = L10n.text("正在验证原桌面会话…")
                 send(.init(type: "resume", id: id, to: peer.id, payload: .init(resumeToken: signalRecovery.token)))
             } else { status = L10n.text("在线 · 仅同账户设备可见") }
+            return
+        }
+        if signal.type == "peers_changed", supportsPresence, coordinator == nil {
+            presenceUpdate?.cancel()
+            presenceUpdate = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, self.generation == token else { return }
+                await self.refresh()
+            }
             return
         }
         if signal.type == "heartbeat" {
@@ -1140,14 +1313,24 @@ final class DesktopCenter: ObservableObject, Identifiable {
         if signal.type == "invite", let from = signal.from {
             guard availableForInvitation else { send(.init(type: "reject", id: id, to: from)); return }
             DesktopSessionLog.record("desktop-invite")
-            // 名称从已认证的通讯录获取，不使用请求携带的名称。
-            await refresh()
+            let sender: DesktopPeer?
+            if verifiedSenderNames {
+                sender = signal.senderName.flatMap { $0.isEmpty ? nil : DesktopPeer(id: from, name: $0) }
+            } else {
+                await refresh()
+                sender = peers.first { $0.id == from }
+            }
             guard generation == token else { return }
             guard online, enabled, cloud?.peerClient != nil, cloud?.account?.id == accountID, availableForInvitation,
-                  let peer = peers.first(where: { $0.id == from }) else {
+                  let peer = sender else {
                 send(.init(type: "reject", id: id, to: from)); return
             }
-            let request = DesktopInvitation(id: id, peer: peer)
+            let preset = signal.payload?.videoPreset.flatMap(DesktopVideoPreset.init(rawValue:))
+            if signal.payload?.videoPreset != nil && preset == nil {
+                send(.init(type: "reject", id: id, to: from, payload: .init(message: L10n.text("不支持请求的画质。"))))
+                return
+            }
+            let request = DesktopInvitation(id: id, peer: peer, videoPreset: preset)
             if unattended.enabled, settingsAccountID == accountID, cloud?.peerClient != nil {
                 guard localSessionAvailable else {
                     send(.init(type: "reject", id: id, to: from, payload: .init(message: L10n.text("对方当前处于休眠、未登录或非活动用户会话，暂时无法无人值守连接。")))); return
@@ -1179,12 +1362,15 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 guard signalRecovery.confirm(signal.payload?.resumeToken, now: ProcessInfo.processInfo.systemUptime) else { return }
                 signalRecoveryTask?.cancel(); signalRecoveryTask = nil; signalRecovering = false
                 status = L10n.text("在线 · 仅同账户设备可见")
+                clipboard?.refresh()
+                if !connected { scheduleRestart(id) } else { updateReadiness() }
                 DesktopSessionLog.record("signal-recovery-confirmed")
                 let candidates = pendingCandidates; pendingCandidates.removeAll()
                 for candidate in candidates { send(candidate) }
             case "accept" where !isHost && rtc == nil:
                 controlAllowed = signal.payload?.control == true; audioAllowed = signal.payload?.audio == true
                 filesAllowed = !restrictedDirectSession && signal.payload?.files == true
+                recordPhase("accept")
                 route = L10n.text("正在建立加密连接")
                 armTimeout(id, seconds: 40, message: isDirect ? L10n.text("无法建立画面连接，请检查两台 Mac 的网络和防火墙。")
                             : L10n.text("无法连接对方，请检查网络或 TURN 中继配置。"))
@@ -1261,7 +1447,11 @@ final class DesktopCenter: ObservableObject, Identifiable {
             guard !Task.isCancelled, self?.sessionID == id else { return }; self?.disconnect(message)
         }
     }
-    func sendInput(_ value: DesktopInput) { if !isHost, controlAllowed { rtc?.send(value) } }
+    func sendInput(_ value: DesktopInput) {
+        guard !isHost, controlAllowed else { return }
+        guard value.kind == "release" || (connected && frameReady && controlReady && !signalRecovering && viewerControlEnabled) else { return }
+        rtc?.send(value)
+    }
 
     var canPerformMacControl: Bool { !isHost && acceptsViewerInput && !remoteScreenLocked }
     func performMacControl(_ action: DesktopMacControl) {
@@ -1283,9 +1473,12 @@ final class DesktopCenter: ObservableObject, Identifiable {
     }
 
     func setViewerPresented(_ presented: Bool) {
+        guard viewerPresented != presented else { return }
         viewerPresented = presented
         clipboard?.refresh()
         video?.isEnabled = presented
+        if presented { observeFrame(); updateReadiness() }
+        else { resetFrame() }
         if !presented {
             // 关闭窗口、切换会话和断开连接都在拆除视频视图前走这里。
             // 不在 dismantleNSView 中发布状态，避免重入 SwiftUI 的销毁事务。
@@ -1308,9 +1501,28 @@ final class DesktopCenter: ObservableObject, Identifiable {
         shortcutDestination = destination
     }
 
-    func requestVideoPreset(_ preset: DesktopVideoPreset) {
-        guard !isHost, connected, let id = sessionID,
+    func setAutomaticQuality(_ enabled: Bool) {
+        automaticQuality = enabled
+        adaptive = DesktopAdaptiveQuality()
+        saveViewerPreferences()
+        if enabled && videoSelection.confirmed?.preset == .smooth { requestVideoPreset(.standard, automatic: true) }
+    }
+
+    private func adaptQuality() {
+        guard automaticQuality, !signalRecovering, connected, frameReady, viewerPresented,
+              !videoSelection.changing, videoSelection.failure == nil,
+              let current = videoSelection.confirmed?.preset, let window = coordinator?.desktopWindow.window else { return }
+        let size = window.contentLayoutRect.size
+        let edge = Double(max(size.width, size.height) * window.backingScaleFactor)
+        if let target = adaptive.target(current: current, metrics: videoMetrics, rtt: latencyMilliseconds, longEdge: edge) {
+            requestVideoPreset(target, automatic: true)
+        }
+    }
+
+    func requestVideoPreset(_ preset: DesktopVideoPreset, automatic: Bool = false) {
+        guard !isHost, connected, !signalRecovering, let id = sessionID,
               let request = videoSelection.begin(preset), let requestID = request.requestID else { return }
+        if !automatic && automaticQuality { setAutomaticQuality(false) }
         videoPreferenceApplied = true
         videoRequestTimeout?.cancel(); videoRequestTimeout = nil
         guard rtc?.sendVideoSettings(request) == true else {
@@ -1328,7 +1540,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         guard !isHost, connected, videoSelection.supported, !videoPreferenceApplied,
               let confirmed = videoSelection.confirmed else { return }
         if confirmed.preset == videoSelection.preference { videoPreferenceApplied = true }
-        else { requestVideoPreset(videoSelection.preference) }
+        else { requestVideoPreset(videoSelection.preference, automatic: automaticQuality) }
     }
 
     func receiveVideoSettings(_ value: DesktopVideoMessage) {
@@ -1656,6 +1868,10 @@ final class DesktopCenter: ObservableObject, Identifiable {
         videoRequestTimeout?.cancel(); videoRequestTimeout = nil
         videoUpdateTask?.cancel(); videoUpdateTask = nil; hostVideoRequestID = nil
         hostVideoPreset = .ultra; videoSelection = DesktopVideoSelection(); videoPreferenceApplied = false
+        configurationTask?.cancel(); configurationTask = nil
+        restartTask?.cancel(); restartTask = nil; restartSent = false
+        resetFrame(); controlReady = false; mediaPath = nil
+        videoMetrics = DesktopVideoMetrics(); latencyHistory.removeAll()
         let disconnectedPeer = peer
         if let reason { DesktopSessionLog.record("disconnect reason=\(reason)") }
         signalRecoveryTask?.cancel(); signalRecoveryTask = nil

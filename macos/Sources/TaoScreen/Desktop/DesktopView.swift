@@ -16,7 +16,10 @@ struct DesktopView: View {
     private var devices: [DesktopPeer] {
         var result = center.viewerSessions.compactMap(\.peer)
         if let host = center.peer, !result.contains(where: { $0.id == host.id }) { result.append(host) }
-        for peer in center.peers where !result.contains(where: { $0.id == peer.id }) { result.append(peer) }
+        let available = center.peers.filter { peer in !result.contains { $0.id == peer.id } }
+        result += available.filter { $0.canHost != false && center.isFavorite($0.id) }
+        result += available.filter { $0.canHost != false && !center.isFavorite($0.id) }
+        result += available.filter { $0.canHost == false }
         return result
     }
     var body: some View {
@@ -35,13 +38,13 @@ struct DesktopView: View {
                         .buttonStyle(.borderless).controlSize(.small).disabled(!center.online).help(L10n.text("刷新设备列表"))
                 }
                 if !center.enabled {
-                    ContentUnavailableView(L10n.text("连接你的另一台 Mac"), systemImage: "display.2",
-                        description: Text(L10n.text("在两台 Mac 上登录同一账户，并开启远程桌面。")))
+                    ContentUnavailableView(L10n.text("连接你的另一台电脑"), systemImage: "display.2",
+                        description: Text(L10n.text("在两台电脑上登录同一账户，并开启远程桌面。")))
                 } else if devices.isEmpty && center.online && center.peerRefreshFailed {
                     ContentUnavailableView(L10n.text("设备列表刷新失败，请检查网络后重试。"), systemImage: "network.slash")
                 } else if devices.isEmpty {
                     ContentUnavailableView(L10n.text("暂无在线设备"), systemImage: "desktopcomputer",
-                        description: Text(L10n.text("在另一台 Mac 登录相同账户并开启远程桌面。设备列表会自动更新。")))
+                        description: Text(L10n.text("在另一台电脑登录相同账户并开启远程桌面。设备列表会自动更新。")))
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
@@ -51,7 +54,7 @@ struct DesktopView: View {
                                 } else if center.peer?.id == peer.id {
                                     DesktopConnectedCard(center: center, portService: center.portService)
                                 } else {
-                                    DesktopAvailableCard(peer: peer, portService: center.portService, canConnect: center.online && center.invitation == nil) {
+                                    DesktopAvailableCard(peer: peer, center: center, portService: center.portService, canConnect: center.online && center.invitation == nil) {
                                         center.connect(to: peer)
                                     }
                                 }
@@ -184,6 +187,10 @@ private struct DesktopDeviceIcon: View {
 
 private struct DesktopAvailableCard: View {
     let peer: DesktopPeer
+    @ObservedObject var center: DesktopCenter
+    @State private var editing = false
+    @State private var alias = ""
+    @State private var editingAccount: String?
     @ObservedObject var portService: DesktopPortService
     @Environment(\.openWindow) private var openWindow
     let canConnect: Bool
@@ -192,13 +199,38 @@ private struct DesktopAvailableCard: View {
         HStack(spacing: 12) {
             DesktopDeviceIcon()
             VStack(alignment: .leading, spacing: 5) {
-                Text(peer.name).font(.headline).lineLimit(1).help(peer.name)
-                Text(L10n.text("信令在线")).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    if center.isFavorite(peer.id) { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+                    Text(center.alias(peer.id) ?? peer.name).font(.headline).lineLimit(1).help(peer.name)
+                    if center.alias(peer.id) != nil { Text(peer.name).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Text(peer.canHost == false ? L10n.text("仅控制端 · 不能接收连接") : L10n.text("信令在线")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
-            Button(L10n.text("端口映射")) { portService.openMapping(for: peer); openWindow(id: "ports") }
-                .disabled(portService.settingsAccountID == nil)
-            Button(L10n.text("连接"), action: connect).buttonStyle(.borderedProminent).disabled(!canConnect)
+            Menu {
+                Button(L10n.text("修改本地备注")) {
+                    alias = center.alias(peer.id) ?? ""
+                    editingAccount = center.settingsAccountID
+                    editing = true
+                }
+                if peer.canHost != false {
+                    Button(center.isFavorite(peer.id) ? L10n.text("取消收藏") : L10n.text("收藏设备")) {
+                        center.updateDevice(peer.id, account: center.settingsAccountID, favorite: !center.isFavorite(peer.id))
+                    }
+                }
+                if portService.peers.contains(where: { $0.id == peer.id }) {
+                    Button(L10n.text("端口映射")) { portService.openMapping(for: peer); openWindow(id: "ports") }
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).fixedSize()
+            .alert(L10n.text("修改本地备注"), isPresented: $editing) {
+                TextField(peer.name, text: $alias)
+                Button(L10n.text("保存")) { center.updateDevice(peer.id, account: editingAccount, alias: alias) }
+                Button(L10n.text("取消"), role: .cancel) {}
+            }
+            if peer.canHost != false {
+                Button(L10n.text("连接"), action: connect).buttonStyle(.borderedProminent).disabled(!canConnect)
+            }
         }.controlSize(.small).padding(16)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
@@ -221,7 +253,7 @@ private struct DesktopConnectedCard: View {
                 }
                 Spacer(minLength: 12)
                 DesktopLatencyLabel(center: center)
-                if let peer = center.peer {
+                if let peer = center.peer, portService.peers.contains(where: { $0.id == peer.id }) {
                     Button(L10n.text("端口映射")) { portService.openMapping(for: peer); openWindow(id: "ports") }
                         .disabled(portService.settingsAccountID == nil)
                 }
@@ -239,7 +271,7 @@ private struct DesktopConnectedCard: View {
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
     private var connectionSummary: String {
-        guard center.connected else { return center.route }
+        if let stage = center.connectionStage { return stage }
         let role = center.isHost ? L10n.text("正在共享此电脑") : L10n.text("已连接")
         return "\(role) · \(center.route) · \(center.controlAllowed ? L10n.text("允许控制") : L10n.text("仅观看"))"
     }
@@ -372,12 +404,20 @@ struct DesktopWorkspaceView: View {
     @ObservedObject var center: DesktopCenter
     @State private var settingsPresented = false
     @StateObject private var connectionInfo: DesktopConnectionPopoverState
+    @State private var fullScreen = false
+    @State private var hoveringToolbar = false
+    @State private var menuOpen = false
+    private var showToolbar: Bool { !fullScreen || hoveringToolbar || settingsPresented || connectionInfo.id != nil || menuOpen }
     init(center: DesktopCenter, hoveredConnectionID: UUID? = nil) {
         self.center = center
         _connectionInfo = StateObject(wrappedValue: DesktopConnectionPopoverState(id: hoveredConnectionID))
     }
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .top) {
+            if let selected = center.selectedViewer {
+                DesktopSessionView(center: selected, settingsPresented: settingsPresented || connectionInfo.id != nil)
+                    .id(selected.id).padding(.top, fullScreen ? 0 : DesktopControlWindow.navigationHeight)
+            }
             HStack(spacing: 8) {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
@@ -395,6 +435,7 @@ struct DesktopWorkspaceView: View {
                     }
                 }.scrollIndicators(.hidden)
                 if let selected = center.selectedViewer {
+                    if fullScreen { DesktopSessionTools(center: selected) }
                     DesktopMacControls(center: selected, releaseFocus: center.desktopWindow.releaseKeyboardFocus)
                     Button { center.desktopWindow.releaseKeyboardFocus() } label: {
                         Label(selected.remoteShortcutsActive ? L10n.text("快捷键：远端") : L10n.text("快捷键：本机"), systemImage: "keyboard")
@@ -417,9 +458,27 @@ struct DesktopWorkspaceView: View {
             }.padding(.leading, 78).padding(.trailing, 10).frame(height: DesktopControlWindow.navigationHeight)
                 .background(DesktopWindowDragArea())
                 .background(.bar)
-            if let selected = center.selectedViewer {
-                DesktopSessionView(center: selected, settingsPresented: settingsPresented || connectionInfo.id != nil).id(selected.id)
+                .offset(y: showToolbar ? 0 : -DesktopControlWindow.navigationHeight)
+                .animation(.easeOut(duration: 0.15), value: showToolbar)
+            if fullScreen && !showToolbar {
+                Color.clear.frame(height: 6).contentShape(Rectangle())
+                    .onHover { if $0 { hoveringToolbar = true } }
             }
+        }
+        .onContinuousHover { phase in
+            guard fullScreen else { return }
+            switch phase {
+            case let .active(point):
+                if point.y <= 6 { hoveringToolbar = true }
+                if point.y > DesktopControlWindow.navigationHeight + 8 { hoveringToolbar = false }
+            case .ended: hoveringToolbar = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            if note.object as? NSWindow === center.desktopWindow.window { fullScreen = true; hoveringToolbar = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            if note.object as? NSWindow === center.desktopWindow.window { fullScreen = false }
         }
         .overlayPreferenceValue(DesktopConnectionAnchorKey.self) { anchors in
             GeometryReader { geometry in
@@ -452,14 +511,38 @@ struct DesktopWorkspaceView: View {
         }
         .onDisappear { connectionInfo.dismiss() }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { notification in
-            if let menu = notification.object as? NSMenu { connectionInfo.menuTracking(menu, active: true) }
+            if let menu = notification.object as? NSMenu { menuOpen = true; connectionInfo.menuTracking(menu, active: true) }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { notification in
-            if let menu = notification.object as? NSMenu { connectionInfo.menuTracking(menu, active: false) }
+            if let menu = notification.object as? NSMenu { menuOpen = false; connectionInfo.menuTracking(menu, active: false) }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             connectionInfo.dismiss()
         }
+    }
+}
+
+private struct DesktopSessionTools: View {
+    @ObservedObject var center: DesktopCenter
+    var body: some View {
+        Menu {
+            Button(L10n.text("自动画质")) { center.setAutomaticQuality(true) }
+            ForEach(DesktopVideoPreset.allCases, id: \.self) { preset in
+                Button(preset.title) { center.requestVideoPreset(preset) }
+            }
+        } label: { Image(systemName: "display") }
+        .menuStyle(.borderlessButton).fixedSize()
+        .disabled(!center.connected || !center.videoSelection.supported || center.videoSelection.changing)
+        .help(L10n.text("画质选择"))
+        Button { center.muted.toggle() } label: {
+            Image(systemName: center.muted ? "speaker.slash" : "speaker.wave.2")
+        }.buttonStyle(.plain).disabled(!center.audioAllowed).help(L10n.text("系统声音"))
+        Button {
+            center.sendInput(.init(kind: "release"))
+            center.viewerControlEnabled.toggle()
+        } label: {
+            Image(systemName: center.viewerControlEnabled ? "cursorarrow" : "eye")
+        }.buttonStyle(.plain).disabled(!center.controlAllowed).help(L10n.text("控制权限"))
     }
 }
 
@@ -554,7 +637,7 @@ private struct DesktopSessionView: View {
             Color.black
             if let track = center.video {
                 DesktopVideoSurface(track: track,
-                    canControl: center.connected && center.controlAllowed && center.viewerControlEnabled && !settingsPresented && !securityPresented,
+                    canControl: center.frameReady && center.controlReady && !center.signalRecovering && center.connected && center.controlAllowed && center.viewerControlEnabled && !settingsPresented && !securityPresented,
                     send: center.sendInput,
                     paste: { center.pasteUnifiedClipboard() },
                     commitText: center.insertLocalText,
@@ -569,11 +652,15 @@ private struct DesktopSessionView: View {
                     shortcutFailure: { error in
                         DispatchQueue.main.async { if center.shortcutCaptureError != error { center.shortcutCaptureError = error } }
                     })
-            } else {
+            }
+            if let phase = center.connectionStage {
                 VStack(spacing: 12) {
                     ProgressView().tint(.white)
-                    Text(center.route).foregroundStyle(.white)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(phase).foregroundStyle(.white)
+                    Button(L10n.text("断开连接")) { center.disconnect() }
+                }
+                .padding(22).background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if center.remoteScreenLocked {
                 DesktopLockedSessionBanner(center: center, settingsPresented: $securityPresented)
@@ -755,7 +842,7 @@ struct DesktopViewerSettings: View {
                     .lineLimit(1)
                     .help(center.peer?.name ?? L10n.text("连接设置"))
                     .accessibilityAddTraits(.isHeader)
-                Text(center.route).font(.caption).foregroundStyle(.secondary)
+                Text(center.connectionStage ?? center.mediaPath ?? L10n.text("已连接")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -826,11 +913,16 @@ struct DesktopViewerSettings: View {
 
     private var videoSettings: some View {
         row(L10n.text("画质选择"), symbol: "display") {
-            Picker(L10n.text("画质选择"), selection: Binding(get: { center.videoSelection.selectedPreset },
-                set: { center.requestVideoPreset($0) })) {
-                ForEach(DesktopVideoPreset.allCases, id: \.self) { Text($0.title).tag($0) }
+            Picker(L10n.text("画质选择"), selection: Binding<DesktopVideoPreset?>(
+                get: { center.automaticQuality ? nil : center.videoSelection.selectedPreset },
+                set: { value in
+                    if let value { center.requestVideoPreset(value) }
+                    else { center.setAutomaticQuality(true) }
+                })) {
+                Text(L10n.text("自动画质")).tag(DesktopVideoPreset?.none)
+                ForEach(DesktopVideoPreset.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
             }
-            .disabled(!center.connected || !center.videoSelection.supported || center.videoSelection.changing)
+            .disabled(!center.connected || center.signalRecovering || !center.videoSelection.supported || center.videoSelection.changing)
         } details: {
             if center.videoSelection.changing {
                 HStack(spacing: 6) {
@@ -981,7 +1073,7 @@ private struct DesktopLatencyLabel: View {
         HStack(spacing: 4) {
             Image(systemName: quality.symbol)
                 .foregroundStyle(quality == .good ? Color.green : quality == .unknown ? .secondary : .orange)
-            Text(center.connected ? center.latencyMilliseconds.map { "\($0.formatted(.number.precision(.fractionLength(0)))) ms" } ?? "— ms" : L10n.text("连接中"))
+            Text(center.connectionStage ?? center.latencyMilliseconds.map { "\($0.formatted(.number.precision(.fractionLength(0)))) ms" } ?? "— ms")
         }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             .accessibilityLabel(L10n.text("连接质量\(quality.title)"))
     }
@@ -995,9 +1087,40 @@ struct DesktopConnectionInfo: View {
         .init(milliseconds: center.connected ? center.latencyMilliseconds : nil)
     }
     private var status: String {
-        if center.signalRecovering { return L10n.text("信令恢复中") }
-        if center.connected { return L10n.text("已连接") }
-        return center.sessionEstablished ? L10n.text("连接恢复中") : L10n.text("正在连接")
+        center.connectionStage ?? L10n.text("已连接")
+    }
+    private func metric(_ value: Double?, unit: String) -> String {
+        guard let value else { return "—" }
+        return "\(value.formatted(.number.precision(.fractionLength(0...2)))) \(unit)"
+    }
+    @ViewBuilder private var metrics: some View {
+        let data = center.videoMetrics
+        if let sample = data.sample {
+            if let w = sample.width, let h = sample.height {
+                row(L10n.text("接收画面"), "\(Int(w)) × \(Int(h)) · \(metric(sample.fps, unit: "fps"))")
+            }
+            row(L10n.text("接收码率"), metric(data.mbps, unit: "Mbps"))
+            if let rate = sample.availableBps {
+                row(L10n.text("可用带宽估计"), metric(rate / 1_000_000, unit: "Mbps"))
+            }
+            row(L10n.text("丢包率"), metric(data.loss.map { $0 * 100 }, unit: "%"))
+            row(L10n.text("网络抖动"), metric(sample.jitter.map { $0 * 1000 }, unit: "ms"))
+            row(L10n.text("解码耗时"), metric(data.decodeMS, unit: "ms"))
+            row(L10n.text("视频编码"), sample.codec ?? "—")
+        }
+        if center.latencyHistory.count > 1 {
+            Canvas { context, size in
+                let values = center.latencyHistory
+                let peak = max(50, values.max() ?? 0)
+                var line = Path()
+                for (i, value) in values.enumerated() {
+                    let point = CGPoint(x: size.width * CGFloat(i) / CGFloat(values.count - 1),
+                                        y: size.height * (1 - value / peak))
+                    if i == 0 { line.move(to: point) } else { line.addLine(to: point) }
+                }
+                context.stroke(line, with: .color(.cyan), lineWidth: 1.5)
+            }.frame(height: 32).accessibilityLabel(L10n.text("往返延迟"))
+        }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1005,7 +1128,7 @@ struct DesktopConnectionInfo: View {
                 Image(systemName: "display.2").foregroundStyle(.white.opacity(0.7))
                 Text(center.peer?.name ?? L10n.text("远程电脑")).fontWeight(.semibold).lineLimit(1)
                 Spacer(minLength: 4)
-                Circle().fill(center.connected && !center.signalRecovering ? Color.green : .orange)
+                Circle().fill(center.connectionStage == nil ? Color.green : .orange)
                     .frame(width: 6, height: 6)
                 Text(status).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
                 if let close {
@@ -1023,13 +1146,15 @@ struct DesktopConnectionInfo: View {
                         if let start = center.connectionTiming.startedAt {
                             row(L10n.text("开始时间"), start.formatted(date: .abbreviated, time: .standard))
                         }
-                        row(L10n.text("连接方式"), center.route)
+                        row(L10n.text("认证方式"), center.isDirect ? (center.restrictedDirectSession ? L10n.text("Tailscale 无人值守") : L10n.text("免登录直连")) : L10n.text("同账号设备"))
+                        row(L10n.text("媒体路径"), center.mediaPath ?? L10n.text("测量中"))
                         row(L10n.text("控制端 IP"), (center.isHost ? center.connectionAddresses.remote : center.connectionAddresses.local)?.description ?? L10n.text("未获取"))
                         row(L10n.text("被控端 IP"), (center.isHost ? center.connectionAddresses.local : center.connectionAddresses.remote)?.description ?? L10n.text("未获取"))
                         row(L10n.text("往返延迟"), center.connected ? center.latencyMilliseconds.map {
                             "\($0.formatted(.number.precision(.fractionLength(0)))) ms · \(quality.title)"
                         } ?? L10n.text("测量中") : "—")
-                        row(L10n.text("控制权限"), center.controlAllowed ? (center.viewerControlEnabled ? L10n.text("允许控制") : L10n.text("已暂停控制")) : L10n.text("仅观看"))
+                        metrics
+                        row(L10n.text("控制权限"), center.controlAllowed ? (center.viewerControlEnabled && center.connectionStage == nil ? L10n.text("允许控制") : L10n.text("已暂停控制")) : L10n.text("仅观看"))
                         row(L10n.text("系统声音"), center.audioAllowed ? (center.muted ? L10n.text("已静音") : L10n.text("已开启")) : L10n.text("未共享"))
                     }
                     Text(L10n.text("连接地址与延迟每 2 秒刷新；中继时显示中继节点 IP。"))

@@ -51,6 +51,7 @@ struct DesktopViewerPreferences: Codable, Equatable {
     // 缺失即沿用升级前的超清 30 帧，不影响旧偏好的解码。
     var videoPreset: DesktopVideoPreset? = nil
     var lockRemoteOnDisconnect: Bool? = nil
+    var automaticQuality: Bool? = nil
 
     static func load(accountID: String?, peerID: UUID, defaults: UserDefaults) -> Self {
         if let accountID, let data = defaults.data(forKey: key(accountID, peerID)),
@@ -166,6 +167,8 @@ struct DesktopConnectionAddresses: Equatable {
 struct DesktopPeer: Codable, Identifiable, Equatable {
     let id: UUID
     let name: String
+    var canHost: Bool? = nil
+    enum CodingKeys: String, CodingKey { case id, name, canHost = "can_host" }
 }
 struct DesktopConfiguration: Decodable {
     struct Server: Decodable {
@@ -183,6 +186,11 @@ struct DesktopSignal: Codable {
     var to: UUID?
     var from: UUID?
     var payload: Payload?
+    var senderName: String?
+    enum CodingKeys: String, CodingKey {
+        case type, id, to, from, payload
+        case senderName = "sender_name"
+    }
     struct Payload: Codable {
         var sdp: String?
         var candidate: String?
@@ -198,15 +206,22 @@ struct DesktopSignal: Codable {
         var independent: Bool?
         var paired: Bool?
         var resumeToken: UUID?
+        var presence: Bool?
+        var verifiedSenderNames: Bool?
+        var videoPreset: String?
+        var iceRestart: Bool?
         enum CodingKeys: String, CodingKey {
             case sdp, candidate, mid, line, control, audio, files, message, code, resume, keepalive, independent, paired
+            case presence, videoPreset, iceRestart
             case resumeToken = "resume_token"
+            case verifiedSenderNames = "sender_name"
         }
     }
 }
 struct DesktopInvitation: Identifiable {
     let id: UUID
     let peer: DesktopPeer
+    var videoPreset: DesktopVideoPreset? = nil
 }
 struct DesktopInput: Codable {
     var kind: String

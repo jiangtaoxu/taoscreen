@@ -54,7 +54,7 @@ private struct DesktopRootView: View {
     private enum ConnectionMode: CaseIterable, Hashable {
         case direct, account
 
-        var title: String { self == .direct ? L10n.text("免登录直连") : L10n.text("账号直连") }
+        var title: String { self == .direct ? L10n.text("免登录直连") : L10n.text("账号设备") }
         var symbol: String { self == .direct ? "point.3.connected.trianglepath.dotted" : "person.crop.circle" }
     }
     private enum LoginSheet: String, Identifiable {

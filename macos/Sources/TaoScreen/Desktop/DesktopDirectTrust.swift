@@ -78,6 +78,7 @@ struct DesktopRecentDirectPeer: Identifiable, Codable, Equatable {
     let address: String
     var name: String
     var lastConnectedAt: Date
+    var publicKey: Data? = nil
 }
 
 /// 在当前 macOS 用户的钥匙串中保存设备私钥和授权列表。

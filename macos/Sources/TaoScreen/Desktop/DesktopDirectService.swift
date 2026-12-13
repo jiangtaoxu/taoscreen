@@ -211,7 +211,13 @@ final class DesktopDirectService: ObservableObject {
         return value
     }
     var directShareURI: String? {
-        guard let code, let address = networkInfo.primaryAddress else { return nil }
+        guard let address = networkInfo.primaryAddress else { return nil }
+        return shareLink(for: address)
+    }
+
+    func shareLink(for address: String) -> String? {
+        guard let code, networkInfo.lanAddresses.contains(address) || networkInfo.tailscaleIP == address ||
+              networkInfo.tailscaleDNSName == address else { return nil }
         let hostPart = address.contains(":") ? "[\(address)]" : address
         let portPart = listeningPort.map { ":\($0)" } ?? ""
         return "taoscreen-direct://\(hostPart)\(portPart)#\(code)"
@@ -475,7 +481,11 @@ final class DesktopDirectService: ObservableObject {
         switch DesktopDirectCredential.parse(credential) {
         case .directURI(let uriEndpoint, let code):
             let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
-            let target = trimmed.isEmpty ? uriEndpoint : (DesktopDirectEndpoint.parse(trimmed) ?? uriEndpoint)
+            guard trimmed.isEmpty || DesktopDirectEndpoint.parse(trimmed) == uriEndpoint else {
+                message = L10n.text("地址与连接链接不一致，请核对后重试。")
+                return
+            }
+            let target = uriEndpoint
             let display: String? = if case .hostPort(let host, _) = target { "\(host)" } else { nil }
             connectLegacy(endpoint: target, code: code.text, displayAddress: display)
         case .legacyCode(let code):
@@ -549,7 +559,7 @@ final class DesktopDirectService: ObservableObject {
             guard self.open(socket, id: id, peer: peer, incoming: false, pairingKey: key, address: address) else {
                 throw CloudError(L10n.text("本机当前无法建立新连接。"))
             }
-            self.recordRecentPeer(address: address, name: name)
+            self.recordRecentPeer(address: address, name: name, publicKey: key)
         }
         socket.start()
     }
@@ -671,7 +681,7 @@ final class DesktopDirectService: ObservableObject {
                                     address: recordedAddress, unattended: unattended) else {
                         throw CloudError(L10n.text("本机当前无法建立新连接。"))
                     }
-                    self.recordRecentPeer(address: recordedAddress, name: name)
+                    self.recordRecentPeer(address: recordedAddress, name: name, publicKey: key)
                 }
                 try socket.send(PAKEAuth(id: id, name: self.deviceName, clientShare: pake.localShare,
                                          clientConfirm: clientConfirm, device: deviceProof))
@@ -936,7 +946,7 @@ final class DesktopDirectService: ObservableObject {
                           self.open(socket, id: id, peer: .init(id: UUID(), name: trusted.name), incoming: false,
                                     unattendedKey: key, unattended: true) else { throw CloudError(L10n.text("本机当前无法建立无人值守连接。")) }
                     _ = self.remember(key, name: trusted.name, incoming: false, address: address)
-                    self.recordRecentPeer(address: address, name: trusted.name)
+                    self.recordRecentPeer(address: address, name: trusted.name, publicKey: key)
                 }
                 socket.start()
             } catch { self.busy = false; self.message = error.localizedDescription }
@@ -1317,10 +1327,10 @@ final class DesktopDirectService: ObservableObject {
         socket.start()
     }
 
-    private func recordRecentPeer(address: String?, name: String) {
+    private func recordRecentPeer(address: String?, name: String, publicKey: Data?) {
         guard let raw = address?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
-        var updated = recentPeers.filter { $0.address != raw }
-        updated.insert(DesktopRecentDirectPeer(address: raw, name: name, lastConnectedAt: .now), at: 0)
+        var updated = recentPeers.filter { $0.address != raw && (publicKey == nil || $0.publicKey != publicKey) }
+        updated.insert(DesktopRecentDirectPeer(address: raw, name: name, lastConnectedAt: .now, publicKey: publicKey), at: 0)
         if updated.count > 8 { updated = Array(updated.prefix(8)) }
         recentPeers = updated
         if let data = try? JSONEncoder().encode(updated) {

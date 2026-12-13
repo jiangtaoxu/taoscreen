@@ -456,20 +456,16 @@ enum DesktopDirectCredential {
     static func parse(_ input: String) -> Self {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .invalid }
-        if trimmed.lowercased().hasPrefix("taoscreen-direct://"),
-           let components = URLComponents(string: trimmed),
-           let host = components.host, !host.isEmpty,
-           let fragment = components.fragment,
-           let code = DesktopDirectCode(fragment) {
-            let portValue = components.port.flatMap(UInt16.init(exactly:)).flatMap(NWEndpoint.Port.init(rawValue:))
-                ?? DesktopDirectEndpoint.port
-            if portValue.rawValue != 0 {
-                let endpoint = DesktopDirectEndpoint.parse(host, defaultPort: portValue)
-                if let endpoint {
-                    return .directURI(endpoint: endpoint, code: code)
-                }
-            }
+        if trimmed.lowercased().hasPrefix("taoscreen-direct:") {
+            guard trimmed.lowercased().hasPrefix("taoscreen-direct://"),
+                  let parts = URLComponents(string: trimmed),
+                  parts.user == nil, parts.password == nil, parts.path.isEmpty, parts.query == nil,
+                  let fragment = parts.fragment, let code = DesktopDirectCode(fragment),
+                  let address = trimmed.dropFirst("taoscreen-direct://".count).split(separator: "#").first,
+                  !address.hasSuffix(":"), let endpoint = DesktopDirectEndpoint.parse(String(address)) else { return .invalid }
+            return .directURI(endpoint: endpoint, code: code)
         }
+        guard !trimmed.contains(where: \.isNewline) else { return .invalid }
         if let code = DesktopDirectCode(trimmed) {
             return .legacyCode(code)
         }
@@ -517,5 +513,39 @@ struct DesktopDirectRateLimiter {
     mutating func recordSuccess() {
         failures = 0
         lockedUntil = nil
+    }
+}
+
+/// 只识别本应用导出的中英文两行文本，或带完整连接码的链接。
+struct DesktopSharedConnection {
+    let address: String
+    let credential: String
+    let endpoint: NWEndpoint
+
+    init?(_ text: String) {
+        guard text.utf8.count <= 4096 else { return nil }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if case .directURI(let endpoint, _) = DesktopDirectCredential.parse(value),
+           let raw = value.dropFirst("taoscreen-direct://".count).split(separator: "#").first {
+            self.address = String(raw)
+            self.credential = value
+            self.endpoint = endpoint
+            return
+        }
+        let lines = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard lines.count == 2,
+              let labels = [("地址：", "临时密码："), ("Address: ", "Temporary password: ")].first(where: {
+                  lines[0].hasPrefix($0.0) && lines[1].hasPrefix($0.1)
+              }) else { return nil }
+        let address = String(lines[0].dropFirst(labels.0.count))
+        guard let endpoint = DesktopDirectEndpoint.parse(address),
+              let password = DesktopTemporaryPassword.normalize(String(lines[1].dropFirst(labels.1.count))) else { return nil }
+        self.address = address
+        self.credential = password
+        self.endpoint = endpoint
+    }
+
+    func conflicts(with input: String) -> Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && DesktopDirectEndpoint.parse(input) != endpoint
     }
 }

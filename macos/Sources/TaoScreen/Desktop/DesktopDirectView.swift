@@ -16,13 +16,17 @@ struct DesktopDirectView: View {
     }
 }
 
-private struct DesktopDirectContent: View {
+struct DesktopDirectContent: View {
     @ObservedObject var service: DesktopDirectService
     @ObservedObject var center: DesktopCenter
     @State private var nearbyRequest: DesktopNearbyDevice?
     @State private var showPermissions = false
     @State private var showTrustedDevices = false
     @State private var showUnattendedPassword = false
+    @State private var pendingShare: DesktopSharedConnection?
+    @State private var manual = false
+    @State private var initializedForm = false
+    @State private var shareAddress: String?
     @State private var targetAddress = ""
     @State private var credential = ""
     @State private var showCredential = false
@@ -48,7 +52,9 @@ private struct DesktopDirectContent: View {
     }
 
     private var connectableTrustedDevices: [DesktopTrustedDevice] {
-        service.trustedDevices.filter(\.canConnect)
+        service.trustedDevices.filter { trusted in
+            trusted.canConnect && (trusted.address == nil || !service.recentPeers.contains { $0.publicKey == trusted.publicKey })
+        }
     }
 
     var body: some View {
@@ -90,13 +96,26 @@ private struct DesktopDirectContent: View {
             }
 
             HStack(alignment: .top, spacing: 18) {
-                hostColumn.frame(minWidth: 330, maxWidth: .infinity, maxHeight: .infinity)
+                hostColumn.frame(minWidth: 330, idealWidth: 350, maxWidth: 390, maxHeight: .infinity)
                 connectColumn.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 18)
+        .onAppear {
+            guard !initializedForm else { return }
+            initializedForm = true
+            manual = service.recentPeers.isEmpty && connectableTrustedDevices.isEmpty
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .alert(L10n.text("请确认目标地址"), isPresented: Binding(
+            get: { pendingShare != nil }, set: { if !$0 { pendingShare = nil } }
+        ), presenting: pendingShare) { info in
+            Button(L10n.text("使用粘贴的地址")) { applyShare(info) }
+            Button(L10n.text("取消"), role: .cancel) {}
+        } message: { info in
+            Text(L10n.text("当前地址：\(targetAddress)\n粘贴地址：\(info.address)"))
+        }
         .sheet(isPresented: $showPermissions) { DesktopPermissionSettingsView(center: center) }
         .sheet(isPresented: $showTrustedDevices) { DesktopTrustedDevicesView(service: service) }
         .sheet(isPresented: $showUnattendedPassword) { DesktopUnattendedPasswordSheet(service: service) }
@@ -117,7 +136,8 @@ private struct DesktopDirectContent: View {
 
                 addressCard
                 temporaryPasswordCard
-                unattendedPasswordCard
+                DisclosureGroup(L10n.text("无人值守")) { unattendedPasswordCard }
+                    .font(.headline)
             }
             .padding(.trailing, 4)
         }
@@ -138,15 +158,16 @@ private struct DesktopDirectContent: View {
                 .help(L10n.text("刷新本机网络与 Tailscale 节点"))
             }
 
-            if let ip = service.networkInfo.tailscaleIP {
-                addressRow(title: "Tailscale IP", value: ip, badge: L10n.text("已复制 Tailscale IP"))
-            }
-            if let dns = service.networkInfo.tailscaleDNSName {
-                addressRow(title: "MagicDNS", value: dns, badge: L10n.text("已复制 MagicDNS"))
-            }
-            if let lan = service.networkInfo.lanAddresses.first {
-                addressRow(title: L10n.text("局域网 IP"), value: service.networkInfo.lanAddresses.joined(separator: " / "),
-                           copyValue: lan, badge: L10n.text("已复制局域网 IP"))
+            if let selected = selectedAddress {
+                Picker(L10n.text("分享地址"), selection: Binding(get: { selected }, set: { shareAddress = $0 })) {
+                    ForEach(addresses, id: \.self) { address in
+                        Text(address == service.networkInfo.tailscaleIP ? "Tailscale · \(address)" :
+                             address == service.networkInfo.tailscaleDNSName ? "MagicDNS · \(address)" :
+                             "\(L10n.text("局域网 IP")) · \(address)").tag(address)
+                    }
+                }
+                Button(L10n.text("复制地址")) { copyPlain(selected, badge: L10n.text("已复制地址")) }
+                    .controlSize(.small)
             }
             if service.networkInfo.tailscaleIP == nil && service.networkInfo.tailscaleDNSName == nil && service.networkInfo.lanAddresses.isEmpty {
                 Text(L10n.text("暂未检测到 Tailscale 或局域网地址，请确认网络或 Tailscale 已连接。"))
@@ -156,21 +177,14 @@ private struct DesktopDirectContent: View {
         .desktopWorkspacePanel()
     }
 
-    private func addressRow(title: String, value: String, copyValue: String? = nil, badge: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title).font(.caption).foregroundStyle(.secondary).frame(width: 74, alignment: .leading)
-            Text(value)
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 4)
-            Button(L10n.text("复制")) {
-                copyPlain(copyValue ?? value, badge: badge)
-            }.controlSize(.small)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(DesktopWorkspaceStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+    private var addresses: [String] {
+        let info = service.networkInfo
+        return [info.tailscaleDNSName, info.tailscaleIP].compactMap { $0 } + info.lanAddresses
+    }
+
+    private var selectedAddress: String? {
+        if let shareAddress, addresses.contains(shareAddress) { return shareAddress }
+        return addresses.first
     }
 
     private var temporaryPasswordCard: some View {
@@ -203,7 +217,7 @@ private struct DesktopDirectContent: View {
                         }
                         if service.code != nil || service.directShareURI != nil {
                             Menu(L10n.text("兼容连接码")) {
-                                if let uri = service.directShareURI {
+                                if let address = selectedAddress, let uri = service.shareLink(for: address) {
                                     Button(L10n.text("复制连接链接")) { copyConcealed(uri, badge: L10n.text("已复制连接链接")) }
                                 }
                                 if let code = service.code {
@@ -304,13 +318,23 @@ private struct DesktopDirectContent: View {
     private var connectColumn: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                columnHeading(L10n.text("连接远程电脑"), symbol: "arrow.up.right.square")
-
-                quickConnectCard
-                tailscalePeersSection
-                trustedDevicesSection
-                nearbyDevicesSection
+                HStack {
+                    columnHeading(L10n.text("连接远程电脑"), symbol: "arrow.up.right.square")
+                    Spacer()
+                    Button(L10n.text("粘贴连接信息"), action: pasteShare).disabled(service.busy)
+                }
+                DisclosureGroup(isExpanded: $manual) {
+                    quickConnectCard.padding(.top, 8)
+                } label: {
+                    Label(L10n.text("手动连接"), systemImage: "bolt.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
                 recentPeersSection
+                trustedDevicesSection
+                tailscalePeersSection
+                if !service.nearby.isEmpty || service.browseMessage != nil || service.networkInfo.tailscalePeers.isEmpty {
+                    nearbyDevicesSection
+                }
             }
             .padding(.trailing, 4)
         }
@@ -318,7 +342,6 @@ private struct DesktopDirectContent: View {
 
     private var quickConnectCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(L10n.text("快速连接"), systemImage: "bolt.fill").font(.subheadline.weight(.semibold))
             TextField(L10n.text("目标地址：Tailscale IP、MagicDNS 或局域网 IP"), text: $targetAddress)
                 .focused($focusedField, equals: .address)
                 .onSubmit { focusedField = .credential }
@@ -341,11 +364,10 @@ private struct DesktopDirectContent: View {
                 .help(showCredential ? L10n.text("隐藏密码") : L10n.text("显示密码"))
             }
 
-            Text(L10n.text("自动识别 6 位临时密码（端口 \(DesktopDirectEndpoint.port.rawValue)）、8 位以上 Tailscale 固定密码（端口 \(DesktopTailscaleAddress.passwordPort.rawValue)）或兼容连接码。"))
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             HStack {
+                Text(L10n.text("临时密码需要对方确认，固定密码仅用于 Tailscale。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(action: submitQuickConnect) { Label(L10n.text("连接"), systemImage: "arrow.right") }
                     .buttonStyle(.borderedProminent)
@@ -375,9 +397,6 @@ private struct DesktopDirectContent: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.text("Tailscale 在线 Mac")).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(service.networkInfo.tailscalePeers) { peer in
-                    let matchedTrusted = connectableTrustedDevices.first { trusted in
-                        trusted.address == peer.ip || (peer.dnsName != nil && trusted.address == peer.dnsName)
-                    }
                     HStack(spacing: 10) {
                         Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
@@ -385,12 +404,9 @@ private struct DesktopDirectContent: View {
                             Text(peer.preferredAddress).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
-                        if let matchedTrusted, let address = matchedTrusted.address {
-                            Button(L10n.text("一键免密")) {
-                                service.connectTrusted(matchedTrusted.publicKey, address: address)
-                            }.disabled(service.busy)
-                        }
-                        Button(L10n.text("填入地址")) {
+                        Button(L10n.text("输入密码")) {
+                            manual = true
+                            credential = ""
                             targetAddress = peer.preferredAddress
                             focusedField = .credential
                         }
@@ -478,16 +494,25 @@ private struct DesktopDirectContent: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.text("最近连接")).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(service.recentPeers) { peer in
+                    let trusted = service.trustedDevices.first { $0.publicKey == peer.publicKey && $0.canConnect }
                     HStack(spacing: 10) {
                         Image(systemName: "clock").foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(peer.name).font(.callout.weight(.medium)).lineLimit(1)
-                            Text(peer.address).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            Text(trusted?.name ?? peer.name).font(.callout.weight(.medium)).lineLimit(1)
+                            Text(trusted?.address ?? peer.address).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            Text(peer.lastConnectedAt.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(L10n.text("填入")) {
-                            targetAddress = peer.address
-                            focusedField = .credential
+                        if let trusted, let address = trusted.address, DesktopDirectEndpoint.parse(address) != nil {
+                            Button(L10n.text("一键免密")) { service.connectTrusted(trusted.publicKey, address: address) }
+                                .buttonStyle(.borderedProminent).disabled(service.busy)
+                        } else {
+                            Button(L10n.text("输入密码")) {
+                                manual = true
+                                credential = ""
+                                targetAddress = trusted?.address ?? peer.address
+                                focusedField = .credential
+                            }
                         }
                         Button {
                             service.removeRecentPeer(address: peer.address)
@@ -505,13 +530,35 @@ private struct DesktopDirectContent: View {
 
     private var shareSummaryText: String? {
         guard let temp = service.formattedTemporaryPassword else { return nil }
-        let address = service.networkInfo.tailscaleDNSName ?? service.networkInfo.primaryAddress
-        guard let address else { return nil }
+        guard let address = selectedAddress else { return nil }
         return L10n.text("地址：\(address)\n临时密码：\(temp)")
+    }
+
+    private func pasteShare() {
+        guard let value = NSPasteboard.general.string(forType: .string),
+              let info = DesktopSharedConnection(value) else {
+            service.message = L10n.text("请复制完整的地址与临时密码，或连接链接。")
+            return
+        }
+        if info.conflicts(with: targetAddress) { pendingShare = info }
+        else { applyShare(info) }
+    }
+
+    private func applyShare(_ info: DesktopSharedConnection) {
+        service.message = nil
+        showCredential = false
+        manual = true
+        targetAddress = info.address
+        credential = info.credential
+        focusedField = .credential
     }
 
     private func submitQuickConnect() {
         guard canSubmitQuickConnect else { return }
+        if let info = DesktopSharedConnection(credential), info.conflicts(with: targetAddress) {
+            pendingShare = info
+            return
+        }
         let value = credential
         credential = ""
         service.connect(address: targetAddress, credential: value)

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import CryptoKit
 import Network
 import Testing
@@ -12,6 +13,52 @@ struct DesktopDirectTests {
         func make(key: P256.Signing.PrivateKey, devices: [DesktopTrustedDevice]) throws -> DesktopTrustedStore {
             values = ["key": key.rawRepresentation, "devices": try JSONEncoder().encode(devices)]
             return .init(read: { [self] in values[$0] }, write: { [self] in values[$0] = $1 })
+        }
+    }
+
+    @Test func importsOnlyCompleteSharesAndChecksTheExplicitTarget() throws {
+        let cn = try #require(DesktopSharedConnection("地址：192.0.2.4\n临时密码：K7M 9P4"))
+        let en = try #require(DesktopSharedConnection("Address: 192.0.2.4\r\nTemporary password: k7m 9p4"))
+        #expect(cn.endpoint == en.endpoint)
+        #expect(cn.credential == "K7M9P4")
+        #expect(!cn.conflicts(with: "192.0.2.4:45871"))
+        #expect(cn.conflicts(with: "192.0.2.4:45873"))
+        #expect(cn.conflicts(with: "not valid"))
+        #expect(DesktopSharedConnection("地址：192.0.2.4\n临时密码：longpassword") == nil)
+        #expect(DesktopSharedConnection("地址：192.0.2.4\n临时密码：K7M 9P4\n第三行") == nil)
+        let code = DesktopDirectCode(fingerprint: Data(repeating: 1, count: 32)).text
+        let uri = try #require(DesktopSharedConnection("taoscreen-direct://[fd00::1]:45871#\(code)"))
+        #expect(uri.conflicts(with: "192.0.2.4"))
+        #expect(!uri.conflicts(with: "fd00::1"))
+        #expect(DesktopSharedConnection("taoscreen-direct://host:80000#\(code)") == nil)
+        #expect(DesktopSharedConnection("taoscreen-direct://example@host#\(code)") == nil)
+    }
+
+    @Test @MainActor func directLayoutFitsWorkspace() async throws {
+        _ = NSApplication.shared
+        let center = DesktopCenter(isDirect: true)
+        let service = DesktopDirectService(center: center, showWindow: false, loopbackOnly: true, inspectNetwork: {
+            .init(tailscaleIP: "100.64.10.24", tailscaleDNSName: "macbook-pro.example.ts.net",
+                  lanAddresses: ["192.0.2.24"], tailscalePeers: [
+                    .init(id: "1", name: "Mac Studio", dnsName: "mac-studio.example.ts.net", ip: "100.64.10.25", os: "macOS")])
+        })
+        defer { service.shutdown() }
+        service.refreshNetworkInfo()
+        try await wait { service.networkInfo.tailscaleIP != nil }
+        let size = CGSize(width: 960, height: 620)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: DesktopDirectContent(service: service, center: center)
+            .environment(\.colorScheme, .dark).background(Color(nsColor: .windowBackgroundColor)))
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.frame = NSRect(origin: .zero, size: size)
+        view.layoutSubtreeIfNeeded()
+        #expect(view.fittingSize.width <= size.width)
+        if let output = ProcessInfo.processInfo.environment["TAOSCREEN_DIRECT_LAYOUT_PREVIEW"] {
+            let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output))
         }
     }
 
@@ -152,6 +199,22 @@ struct DesktopDirectTests {
         viewer.connect(endpoint: .hostPort(host: "127.0.0.1", port: port), code: identity.code.text)
         try await wait { state.hostConnected && viewer.center.viewerSessions.first?.connected == true }
         let connection = try #require(viewer.center.viewerSessions.first)
+        connection.setViewerPresented(true)
+        try await wait { connection.controlReady }
+        connection.sendInput(.init(kind: "move", x: 0.1, y: 0.2))
+        #expect(!connection.frameReady)
+        var buffer: CVPixelBuffer?
+        let result = CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &buffer)
+        try #require(result == kCVReturnSuccess)
+        let pixels = try #require(buffer)
+        let capturer = RTCVideoCapturer(delegate: host.source)
+        try await wait("收到解码首帧") {
+            let timestamp = Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
+            host.source.capturer(capturer, didCapture: RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: pixels),
+                                                                   rotation: ._0, timeStampNs: timestamp))
+            return connection.frameReady
+        }
+        #expect(state.input == nil)
         try await wait {
             connection.sendInput(.init(kind: "move", x: 0.4, y: 0.6))
             return state.input != nil

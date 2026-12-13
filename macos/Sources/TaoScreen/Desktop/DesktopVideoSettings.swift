@@ -165,3 +165,81 @@ enum DesktopVideoUpdate {
         }
     }
 }
+
+/// 只使用当前视频流的统计增量。切流、计数器重置和缺少样本时不推断丢包或带宽。
+struct DesktopVideoSample {
+    var stream: String
+    var time: TimeInterval
+    var bytes, received, lost, decoded, decodeTime: Double?
+    var jitter, fps, width, height: Double?
+    var codec: String?
+    var availableBps: Double?
+
+    static func read(_ stats: [String: (type: String, values: [String: NSObject])]) -> Self? {
+        let video = stats.filter { $0.value.type == "inbound-rtp" && $0.value.values["kind"] as? String == "video" }
+        guard video.count == 1, let (id, report) = video.first else { return nil }
+        var availableBps: Double?
+        if let transport = report.values["transportId"] as? String,
+           let pair = stats[transport]?.values["selectedCandidatePairId"] as? String,
+           let rate = (stats[pair]?.values["availableIncomingBitrate"] as? NSNumber)?.doubleValue,
+           rate.isFinite, rate > 0 { availableBps = rate }
+        func value(_ key: String) -> Double? {
+            guard let n = (report.values[key] as? NSNumber)?.doubleValue, n.isFinite, n >= 0 else { return nil }
+            return n
+        }
+        let codec = (report.values["codecId"] as? String).flatMap { stats[$0]?.values["mimeType"] as? String }
+        return Self(stream: id, time: ProcessInfo.processInfo.systemUptime,
+                    bytes: value("bytesReceived"), received: value("packetsReceived"), lost: value("packetsLost"),
+                    decoded: value("framesDecoded"), decodeTime: value("totalDecodeTime"), jitter: value("jitter"),
+                    fps: value("framesPerSecond"), width: value("frameWidth"), height: value("frameHeight"),
+                    codec: codec, availableBps: availableBps)
+    }
+}
+
+struct DesktopVideoMetrics {
+    var sample: DesktopVideoSample?
+    var loss, mbps, decodeMS: Double?
+    mutating func update(_ next: DesktopVideoSample?) {
+        defer { sample = next }
+        loss = nil; mbps = nil; decodeMS = nil
+        guard let last = sample, let next, last.stream == next.stream, next.time > last.time else { return }
+        func delta(_ key: KeyPath<DesktopVideoSample, Double?>) -> Double? {
+            guard let a = last[keyPath: key], let b = next[keyPath: key], b >= a else { return nil }
+            return b - a
+        }
+        if let bytes = delta(\.bytes) { mbps = bytes * 8 / (next.time - last.time) / 1_000_000 }
+        if let received = delta(\.received), let lost = delta(\.lost), received + lost > 0 {
+            loss = lost / (received + lost)
+        }
+        if let decoded = delta(\.decoded), let seconds = delta(\.decodeTime), decoded > 0 {
+            decodeMS = 1000 * seconds / decoded
+        }
+    }
+}
+
+/// 自动档按持续拥塞降档，稳定更长时间才升档。手动档不参与。
+struct DesktopAdaptiveQuality {
+    private var bad = 0, good = 0
+    mutating func target(current: DesktopVideoPreset, metrics: DesktopVideoMetrics,
+                         rtt: Double?, longEdge: Double) -> DesktopVideoPreset? {
+        let ladder: [DesktopVideoPreset] = [.economy, .standard, .high, .ultra]
+        guard let rtt, let loss = metrics.loss, let jitter = metrics.sample?.jitter,
+              let index = ladder.firstIndex(of: current), longEdge > 0 else {
+            bad = 0; good = 0; return nil
+        }
+        let ceiling = ladder.firstIndex { Double($0.maximumLongEdge) >= longEdge } ?? ladder.count - 1
+        // 静止桌面帧率与接收码率会降低，不能据此判断网络拥塞。
+        var overloaded = rtt > 180 || loss > 0.04 || jitter > 0.055
+        if let decodeMS = metrics.decodeMS, decodeMS > 30 { overloaded = true }
+        var mayUpgrade = index < ceiling && loss < 0.01 && jitter < 0.025 && rtt < 85
+        if let rate = metrics.sample?.availableBps {
+            if rate < Double(current.initialBitrate) * 0.8 { overloaded = true }
+            if mayUpgrade && rate < Double(ladder[index + 1].initialBitrate) * 1.2 { mayUpgrade = false }
+        }
+        bad = overloaded || index > ceiling ? bad + 1 : 0
+        good = !overloaded && mayUpgrade ? good + 1 : 0
+        if bad >= 3, index > 0 { bad = 0; return ladder[index - 1] }
+        if good >= 10 { good = 0; return ladder[index + 1] }
+        return nil
+    }
+}
