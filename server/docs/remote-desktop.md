@@ -17,8 +17,8 @@
 ## 桌面 API
 
 - `GET /v1/desktop/config`：`ice_servers`、`relay_available`、`expires_at`。每项为 `urls`，TURN 另有短期 `username`/`credential`。共享密钥只在服务端与 coturn 保存。
-- `GET /v1/desktop/peers`：`{"peers":[{"id":"设备 UUID","name":"设备名称"}]}`，只返回同账号、已登录且桌面信令在线的其他设备。
-- `GET /v1/desktop/signal`：WebSocket，同一账号设备同时一条，重复连接 HTTP 409。每 25 秒心跳，在线租约 70 秒；收到 Pong 才延长租约。
+- `GET /v1/desktop/peers`：`{"peers":[{"id":"设备 UUID","name":"设备名称","can_host":true}]}`，只返回同账号、已登录且桌面信令在线的其他设备。发起连接时筛选 `can_host=true`，收到邀请时可通过完整列表核对发起者名称。
+- `GET /v1/desktop/signal`：WebSocket，同一账号设备同时一条，重复连接 HTTP 409。每 25 秒心跳，在线租约 70 秒；收到 Pong 才延长租约。使用查询参数 `role=viewer` 声明仅作为控制端，其在线记录的 `can_host` 为 `false`。向该设备发出邀请会收到 `viewer_only`。
 
 消息格式为 `{"type":"invite","id":"会话 UUID","to":"设备 UUID","payload":{}}`。服务端覆盖 `from` 为鉴权设备，并规范化 UUID。不得以客户端自报身份替代账号/会话归属。
 

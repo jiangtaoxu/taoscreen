@@ -441,6 +441,14 @@
     "/v1/desktop/signal": {
       "get": {
         "summary": "WebSocket 桌面信令",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "description": "声明仅作为控制端",
+            "schema": { "type": "string", "enum": ["viewer"] }
+          }
+        ],
         "responses": {
           "101": {
             "description": "成功"
@@ -1200,6 +1208,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "can_host": {
+            "type": "boolean",
+            "description": "当前桌面信令连接是否能作为被控端"
           }
         },
         "required": [

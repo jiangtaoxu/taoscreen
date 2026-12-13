@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>TaoScreen 涛子远程桌面</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="brand"><img src="./icon.png" alt=""><span>TaoScreen</span></header>
+  <nav class="workspace-bar" aria-label="工作区">
+    <div class="segmented"><button id="direct-tab" title="当前 Windows 版本暂未提供免登录直连" disabled>免登录直连</button><button id="home-tab" aria-current="page">账号直连</button></div>
+    <div class="window-tools"><span id="account-label"></span><button id="settings" aria-label="设置" title="设置">⚙</button></div>
+  </nav>
+  <main id="home">
+    <section id="login" class="login-view">
+      <div class="panel login-card">
+        <span class="symbol account-symbol" aria-hidden="true">◎</span>
+        <h1>登录 TaoScreen</h1>
+        <p>在设备上登录同一个账号，即可连接。</p>
+        <div class="login-options">
+          <button class="provider" id="google" hidden><img src="./google.png" alt="">使用 Google 登录</button>
+          <button class="provider" id="github" hidden><img src="./github.svg" alt="">使用 GitHub 登录</button>
+          <form id="password-form" hidden>
+            <label>邮箱<input id="email" type="email" autocomplete="username" maxlength="254" required></label>
+            <label>密码<input id="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+            <button type="submit" class="primary">使用邮箱登录</button>
+          </form>
+        </div>
+        <p id="login-status" role="status" class="caption">正在查找可用的登录方式…</p>
+      </div>
+    </section>
+    <section id="desktop" class="desktop" hidden>
+      <div class="panel hero">
+        <span class="symbol screen-symbol" aria-hidden="true">▣</span>
+        <div><h1>远程桌面</h1><p><span id="online-dot" class="dot" aria-hidden="true"></span><span id="online-status" role="status">正在连接…</span></p></div>
+        <label class="sharing-switch">开启远程桌面 <input id="hosting" type="checkbox" role="switch"></label>
+      </div>
+      <div class="panel permissions">
+        <div><span>访问权限</span><small>连接时选择屏幕、键鼠、声音和剪贴板权限</small></div>
+        <div><span>连接确认</span><small>每次连接时确认</small></div>
+      </div>
+      <section class="panel devices">
+        <header><h2>同账号设备 <span id="device-count" class="count">0</span></h2><button id="refresh" class="text-button">↻　刷新</button></header>
+        <div id="device-list"></div>
+        <p id="empty-devices" class="empty">当前没有可连接的设备</p>
+      </section>
+      <p id="relay" class="caption"></p>
+    </section>
+  </main>
+  <section id="remote" class="remote" hidden aria-label="远程连接">
+    <div id="session-tabs" class="session-tabs" aria-label="连接标签"></div>
+    <div class="remote-toolbar">
+      <div class="remote-info"><strong id="peer-name"></strong><span id="peer-status" role="status"></span></div>
+      <label class="quality-label">画质 <select id="quality">
+        <option value="economy">节省流量 · 720p / 15</option><option value="standard" selected>标准 · 1080p / 30</option>
+        <option value="smooth">流畅优先 · 1080p / 60</option><option value="high">高清 · 1440p / 30</option><option value="ultra">超清 · 4K / 30</option>
+      </select></label>
+      <button id="sound" aria-pressed="false">声音</button>
+      <button id="clipboard" aria-pressed="false">剪贴板</button>
+      <button id="send-file">发送文件</button>
+      <button id="type-text">输入文字</button>
+      <button id="full">全屏</button>
+      <button id="disconnect" class="danger">结束</button>
+    </div>
+    <div id="screen-wrap" class="screen-wrap">
+      <video id="view" tabindex="0" autoplay playsinline muted aria-label="远程桌面画面"></video>
+      <div id="waiting" class="waiting" role="status">等待远端画面…</div>
+    </div>
+    <footer class="remote-footer"><span id="connection-stats"></span><span>点击画面捕获输入 · Ctrl+Alt+Esc 释放</span></footer>
+  </section>
+  <div id="session-dock" class="session-dock" hidden></div>
+  <div id="host-bar" class="host-bar" hidden><span id="host-status"></span><button id="return-file">发送文件</button><button id="stop-sharing" class="danger">停止共享</button></div>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <dialog id="preferences">
+    <form id="preferences-form">
+      <h2>设置</h2>
+      <label>自定义服务器<input id="server" type="url" required spellcheck="false"></label>
+      <label>外观<select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+      <div class="dialog-actions"><button type="button" data-close="preferences">关闭</button><button type="button" id="logout" class="danger">退出登录</button><button type="submit" class="primary">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="invitation">
+    <form id="invitation-form">
+      <h2>远程桌面连接请求</h2>
+      <p id="requester"></p>
+      <label>共享显示器<select id="display" required></select></label>
+      <div class="checks">
+        <label><input id="allow-control" type="checkbox" checked> 允许键鼠控制</label>
+        <label><input id="allow-audio" type="checkbox"> 共享系统声音</label>
+        <label><input id="allow-clipboard" type="checkbox"> 允许文本剪贴板同步</label>
+        <label><input id="allow-files" type="checkbox"> 允许文件传输</label>
+      </div>
+      <div class="dialog-actions"><button type="button" id="reject">拒绝</button><button type="submit" id="accept" class="primary">接受并共享</button></div>
+    </form>
+  </dialog>
+  <dialog id="compose">
+    <form id="compose-form">
+      <h2>使用本机输入法</h2>
+      <label>发送文字<textarea id="compose-text" rows="4" maxlength="8192" required></textarea></label>
+      <div class="dialog-actions"><button type="button" data-close="compose">取消</button><button type="submit" class="primary">发送</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

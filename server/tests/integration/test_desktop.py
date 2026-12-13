@@ -25,12 +25,28 @@ class DesktopTests(unittest.TestCase):
         data["device"] = device
         return data
 
-    def connect(self, account):
-        sock = EventSocket(account["access_token"], "/v1/desktop/signal")
+    def connect(self, account, path="/v1/desktop/signal"):
+        sock = EventSocket(account["access_token"], path)
         self.sockets.append(sock)
         self.assertEqual(sock.status, 101)
         self.assertEqual(sock.wait("hello")["from"], account["device"])
         return sock
+
+    def test_controller_only_role_is_discoverable_and_cannot_receive_invitations(self):
+        viewer = self.connect(self.a, "/v1/desktop/signal?role=viewer")
+        host = self.connect(self.b)
+        _, viewer_list, _ = request("GET", "/v1/desktop/peers", token=self.a["access_token"])
+        _, host_list, _ = request("GET", "/v1/desktop/peers", token=self.b["access_token"])
+        self.assertEqual([(p["id"], p["can_host"]) for p in viewer_list["peers"]], [(self.b["device"], True)])
+        self.assertEqual([(p["id"], p["can_host"]) for p in host_list["peers"]], [(self.a["device"], False)])
+        self.send(host, "invite", uid(), self.a)
+        self.assertEqual(host.wait("error")["payload"]["code"], "viewer_only")
+
+        session = uid()
+        self.send(viewer, "invite", session, self.b)
+        self.assertEqual(host.wait("invite")["from"], self.a["device"])
+        self.send(host, "accept", session, self.a, control=True)
+        self.assertTrue(viewer.wait("accept")["payload"]["control"])
 
     def send(self, sock, kind, session, target, **payload):
         # Swift UUID encoding uses uppercase; deliberately exercise canonicalization.

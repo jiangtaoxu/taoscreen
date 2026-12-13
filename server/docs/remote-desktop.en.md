@@ -13,8 +13,8 @@ Sign-in returns `user_id`, `device_id`, `session_id`, `access_token`, `refresh_t
 ## Desktop signaling
 
 - `GET /v1/desktop/config` returns ICE URLs, relay availability, expiry, and temporary TURN credentials where configured.
-- `GET /v1/desktop/peers` lists other devices on the same account with active desktop signaling.
-- `GET /v1/desktop/signal` is a WebSocket with one active desktop connection per device. A duplicate returns HTTP 409. The heartbeat is 25 seconds. A Pong extends the 70-second online lease.
+- `GET /v1/desktop/peers` lists other devices on the same account with active desktop signaling. Use `can_host` to select invitation targets and the full list to resolve the name of an authenticated caller.
+- `GET /v1/desktop/signal` is a WebSocket with one active desktop connection per device. A duplicate returns HTTP 409. The heartbeat is 25 seconds. A Pong extends the 70-second online lease. The optional `role=viewer` query parameter marks the connection as controller-only and sets `can_host=false`. Invitations to that device return `viewer_only`.
 
 Business messages include `type`, session UUID `id`, destination device UUID `to`, and optional `payload`. The server sets `from` to the authenticated device. The flow is `invite → accept/reject → offer → answer → candidate → end`. Participants cannot change mid-session. The receiving Mac grants screen, control, audio, and file permissions at acceptance.
 

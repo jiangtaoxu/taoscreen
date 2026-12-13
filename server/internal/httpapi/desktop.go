@@ -76,6 +76,20 @@ func desktopChannel(user, device string) string {
 func peerOnline(purpose, user, device string) string {
 	return "taoscreen:" + purpose + ":online:" + user + ":" + device
 }
+
+const viewerLeasePrefix = "viewer:"
+
+func (s *Server) peerPresence(ctx context.Context, purpose, user, device string) (online, canHost bool, err error) {
+	lease, err := s.Redis.Get(ctx, peerOnline(purpose, user, device)).Result()
+	if errors.Is(err, redis.Nil) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return true, purpose != "desktop" || !strings.HasPrefix(lease, viewerLeasePrefix), nil
+}
+
 func peerChannel(purpose, user, device string) string {
 	return "taoscreen:" + purpose + ":signal:" + user + ":" + device
 }
@@ -105,12 +119,17 @@ func (s *Server) peersForPurpose(w http.ResponseWriter, r *http.Request, purpose
 		if id == me.Device {
 			continue
 		}
-		online, e := s.Redis.Exists(r.Context(), peerOnline(purpose, me.User, id)).Result()
+		online, canHost, e := s.peerPresence(r.Context(), purpose, me.User, id)
 		if e != nil {
 			return e
 		}
-		if online > 0 {
-			peers = append(peers, map[string]any{"id": id, "name": name})
+		if online {
+			peer := map[string]any{"id": id, "name": name}
+			if purpose == "desktop" {
+				// 被控端仍需从同账号设备中查询邀请发起方的名称。
+				peer["can_host"] = canHost
+			}
+			peers = append(peers, peer)
 		}
 	}
 	if err = rows.Err(); err != nil {
@@ -182,12 +201,15 @@ func (s *Server) routePeerSession(ctx context.Context, me identity, m desktopMes
 	}
 	key := peerSessionKey(purpose, me.User, m.ID)
 	if m.Type == "invite" {
-		exists, e := s.Redis.Exists(ctx, peerOnline(purpose, me.User, m.To)).Result()
+		online, canHost, e := s.peerPresence(ctx, purpose, me.User, m.To)
 		if e != nil {
 			return e
 		}
-		if exists == 0 {
+		if !online {
 			return problem(409, "offline", "对方未开启此用途的在线服务")
+		}
+		if !canHost {
+			return problem(409, "viewer_only", "对方设备仅支持发起远程连接")
 		}
 		raw, _ := json.Marshal(desktopSession{Viewer: me.Device, Host: m.To, ViewerSession: me.Session})
 		ok, e := s.Redis.SetNX(ctx, key, raw, 60*time.Second).Result()
@@ -318,20 +340,30 @@ func (s *Server) limitPeerSignals(ctx context.Context, me identity, purpose stri
 	return nil
 }
 func (s *Server) desktopSignal(w http.ResponseWriter, r *http.Request) error {
-	return s.peerSignal(w, r, "desktop", s.routeDesktop)
+	role := r.URL.Query()["role"]
+	if len(role) == 0 {
+		return s.peerSignal(w, r, "desktop", false, s.routeDesktop)
+	}
+	if len(role) != 1 || role[0] != "viewer" {
+		return invalid("无效的桌面信令设备角色")
+	}
+	return s.peerSignal(w, r, "desktop", true, s.routeDesktop)
 }
 
 func (s *Server) portsSignal(w http.ResponseWriter, r *http.Request) error {
-	return s.peerSignal(w, r, "ports", s.routePorts)
+	return s.peerSignal(w, r, "ports", false, s.routePorts)
 }
 
 // 每种用途独立租约、频道和会话，断开桌面连接不影响端口转发。
-func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose string, route func(context.Context, identity, desktopMessage) error) error {
+func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose string, viewerOnly bool, route func(context.Context, identity, desktopMessage) error) error {
 	me := owner(r)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	lease := uuid.NewString()
-	key := "taoscreen:" + purpose + ":online:" + me.User + ":" + me.Device
+	if viewerOnly {
+		lease = viewerLeasePrefix + lease
+	}
+	key := peerOnline(purpose, me.User, me.Device)
 	ok, err := s.Redis.SetNX(ctx, key, lease, presenceTTL).Result()
 	if err != nil {
 		return err
@@ -435,7 +467,14 @@ func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose stri
 			if !active() {
 				return nil
 			}
-			if err = route(ctx, me, message); err != nil {
+			if viewerOnly && message.Type == "accept" {
+				if err = s.limitPeerSignals(ctx, me, purpose); err == nil {
+					err = problem(403, "viewer_only", "此设备仅支持发起远程连接")
+				}
+			} else {
+				err = route(ctx, me, message)
+			}
+			if err != nil {
 				code, messageText := "service_unavailable", "信令服务暂不可用，请稍后重试"
 				var apiError *APIError
 				if errors.As(err, &apiError) {
@@ -456,6 +495,9 @@ func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose stri
 			}
 			var m desktopMessage
 			if json.Unmarshal([]byte(message.Payload), &m) == nil && m.To == me.Device {
+				if viewerOnly && m.Type == "invite" {
+					continue
+				}
 				if write(m) != nil {
 					return nil
 				}
