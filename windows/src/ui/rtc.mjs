@@ -77,15 +77,22 @@ export class DesktopRTC {
     return true;
   }
 
-  async local(type) {
+  async local(type, restart = false) {
     const pc = this.pc;
     if (this.closed) return;
-    const description = type === 'offer' ? await pc.createOffer() : await pc.createAnswer();
+    this.advertised = false;
+    const description = type === 'offer' ? await pc.createOffer({ iceRestart: restart }) : await pc.createAnswer();
     await pc.setLocalDescription(description);
     if (this.closed) return;
-    if (!(await this.transport(type, { sdp: description.sdp }))) throw new Error('信令未在线。');
+    if (!(await this.transport(type, { sdp: description.sdp, iceRestart: restart }))) throw new Error('信令未在线。');
     this.advertised = true;
     for (const candidate of this.outgoingCandidates.splice(0)) await this.transport('candidate', candidate);
+  }
+
+  async restart() {
+    if (this.closed || this.capture || this.restarting || this.pc.signalingState !== 'stable') return;
+    this.restarting = true;
+    await this.local('offer', true);
   }
 
   async signal(type, value) {
@@ -93,16 +100,19 @@ export class DesktopRTC {
     if (type === 'candidate') {
       if (!value || typeof value.candidate !== 'string' || !Number.isInteger(value.line)) return;
       const candidate = { candidate: value.candidate, sdpMid: value.mid ?? null, sdpMLineIndex: value.line };
-      if (this.pc.remoteDescription) await this.pc.addIceCandidate(candidate);
+      if (this.pc.remoteDescription && !this.restarting) await this.pc.addIceCandidate(candidate);
       else if (this.incomingCandidates.length < 256) this.incomingCandidates.push(candidate);
       return;
     }
-    if (!['offer', 'answer'].includes(type) || typeof value?.sdp !== 'string' || this.pc.remoteDescription) return;
+    if (!['offer', 'answer'].includes(type) || typeof value?.sdp !== 'string') return;
+    if (this.pc.remoteDescription && !(type === 'offer' && value.iceRestart === true &&
+        this.pc.signalingState === 'stable') && !(type === 'answer' && this.restarting)) return;
     if ((type === 'offer') !== Boolean(this.capture)) throw new Error('远程桌面方向与会话不匹配。');
     await this.pc.setRemoteDescription({ type, sdp: value.sdp });
     if (this.closed) return;
+    this.restarting = false;
     for (const candidate of this.incomingCandidates.splice(0)) await this.pc.addIceCandidate(candidate);
-    if (type === 'offer') await this.local('answer');
+    if (type === 'offer') await this.local('answer', value.iceRestart === true);
   }
 
   quality(name, requestID) {
@@ -141,12 +151,12 @@ export class DesktopRTC {
     let pair;
     for (const report of stats.values()) {
       if (report.type === 'transport' && report.selectedCandidatePairId) pair = stats.get(report.selectedCandidatePairId);
-      else if (!pair && report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') pair = report;
     }
     if (!pair) return null;
     const local = stats.get(pair.localCandidateId);
     const remote = stats.get(pair.remoteCandidateId);
-    return { relay: local?.candidateType === 'relay' || remote?.candidateType === 'relay',
+    const relay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+    return { relay: relay || (local?.candidateType && remote?.candidateType ? false : null),
       rtt: Number.isFinite(pair.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null };
   }
 

@@ -175,7 +175,7 @@ export class Account {
     try {
       const token = await this.token();
       if (this.connecting !== attempt || !this.onlineRequested) return;
-      const url = new URL('/v1/desktop/signal', this.origin);
+      const url = new URL('/v1/desktop/signal?presence=1', this.origin);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       if (!this.host) url.searchParams.set('role', 'viewer');
       const socket = new WebSocket(url, { headers: { Authorization: `Bearer ${token}`, 'Accept-Language': 'zh-CN' } });

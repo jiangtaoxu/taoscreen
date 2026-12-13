@@ -1,4 +1,5 @@
 import { keyboardPacket, presets, uuid, videoPoint } from '../wire.mjs';
+import { readiness, setDeadline } from './session.mjs';
 import { DesktopRTC } from './rtc.mjs';
 import { ClipboardBridge, pasteText } from './clipboard.mjs';
 import { DesktopFiles } from './files.mjs';
@@ -10,6 +11,7 @@ const hide = (id, value) => { field(id).hidden = value; };
 const sessions = new Map();
 const video = field('view');
 let account, invitation, selected, hosting = localStorage.getItem('hosting') === 'true';
+let verifiedNames = false, presence = false, lastRefresh = 0, refreshIndex = 0;
 let online = false, resumeSupported = false, keepaliveSupported = false, frame, noticeTimer;
 const active = () => sessions.get(selected);
 const sharing = () => [...sessions.values()].find(session => session.host);
@@ -99,14 +101,18 @@ function renderDevices(list) {
 
 async function refreshDevices() {
   if (!online || !account?.email) return;
+  const ticket = ++refreshIndex;
   const startingAccount = account;
   const peers = await api.peers();
+  if (ticket !== refreshIndex || !online) return;
+  lastRefresh = Date.now();
   if (online && startingAccount.email === account.email && startingAccount.origin === account.origin) renderDevices(peers);
 }
 
 function select(id) {
   const old = active();
   if (old && old.id !== id) {
+    stopFrame(old);
     old.rtc?.send({ kind: 'release' });
     old.bridge?.watch(false);
     old.rtc?.audio?.enable(false).catch(() => {});
@@ -114,7 +120,7 @@ function select(id) {
   video.blur();
   selected = id;
   const session = active();
-  session?.bridge?.watch(session.clipboardEnabled === true);
+  if (session?.live) updateReady(session);
   if (session?.soundEnabled) session.rtc?.audio?.enable(true).catch(() => {});
   render();
 }
@@ -128,7 +134,7 @@ function viewTabs() {
 }
 
 function canControl(session = active()) {
-  return session && session.rtc?.control?.readyState === 'open' && session.control && !session.locked && !session.recovering && !session.mediaDisconnected;
+  return session && session.control && !session.locked && readiness(session) === 'ready';
 }
 
 function canTransfer(session) {
@@ -147,7 +153,7 @@ function render() {
     setText('peer-name', session.peer.name);
     setText('peer-status', session.status);
     setText('waiting', session.status);
-    hide('waiting', Boolean(session.stream));
+    hide('waiting', Boolean(session.frameReady && !session.mediaDisconnected && !session.recovering));
     field('quality').disabled = !session.quality || !!session.qualityRequest || session.recovering;
     field('quality').value = session.qualityRequest?.preset ?? session.quality ?? 'standard';
     field('type-text').disabled = !canControl(session);
@@ -171,20 +177,67 @@ function send(session, type, payload) {
   return api.signal({ type, id: session.id, to: session.peer.id, ...(payload ? { payload } : {}) });
 }
 
+function stopFrame(session) {
+  if (session.frameCallback != null) video.cancelVideoFrameCallback(session.frameCallback);
+  session.frameCallback = null;
+  session.frameReady = false;
+  if (session.live) setDeadline(session, null);
+}
+
+function updateReady(session) {
+  const phase = readiness(session);
+  if (phase === 'pending') return;
+  if (phase === 'frame') {
+    session.status = '加密连接已建立，等待第一帧画面…';
+    if (active() !== session || session.frameCallback != null) return;
+    setDeadline(session, 'frame', close);
+    if (!session.stream) return;
+    if (video.srcObject !== session.stream) video.srcObject = session.stream;
+    session.frameCallback = video.requestVideoFrameCallback(() => {
+      session.frameCallback = null;
+      if (active() !== session || video.srcObject !== session.stream || session.mediaDisconnected) return;
+      session.frameReady = true;
+      updateReady(session);
+      render();
+    });
+  } else if (phase === 'control') {
+    session.status = '正在准备控制通道…';
+    setDeadline(session, 'control', close);
+  } else {
+    setDeadline(session, null);
+    session.status = session.locked ? '远程设备已锁定 · 仅观看' : session.control ? '已连接 · 键鼠控制' : '已连接 · 仅观看';
+    if (active() === session) session.bridge?.watch(session.clipboardEnabled === true);
+  }
+}
+
+function restartMedia(session) {
+  if (!session.live || session.host || session.recovering || !session.mediaDisconnected) return;
+  clearTimeout(session.restartTimer);
+  session.restartTimer = setTimeout(() => {
+    if (sessions.get(session.id) !== session || session.recovering || !session.mediaDisconnected) return;
+    session.queue = session.queue.then(() => session.rtc.restart()).catch(error => close(session, error.message));
+  }, 2000);
+}
+
 function prepSession(session) {
   sessions.set(session.id, session);
   session.queue = Promise.resolve();
-  session.timeout = setTimeout(() => close(session, '等待对方响应超时。'), 55_000);
+  setDeadline(session, session.host ? 'host' : 'invite', close);
 }
 
 async function startViewer(peer) {
+  if (peer.can_host === false) throw new Error('此设备仅能发起连接。');
   if (!online || viewTabs().length >= 8) throw new Error('无法开启更多远程会话。');
   const existing = [...sessions.values()].find(session => !session.host && session.peer.id === peer.id);
   if (existing) return select(existing.id);
   const session = { id: crypto.randomUUID(), peer, host: false, status: '等待对方确认…' };
   prepSession(session);
   select(session.id);
-  if (!await send(session, 'invite')) close(session, '信令服务当前离线。', false);
+  session.qualityKey = JSON.stringify(['videoPreset', account.origin, account.email, peer.id]);
+  const preset = localStorage.getItem(session.qualityKey) ?? 'standard';
+  if (!Object.hasOwn(presets, preset)) return close(session, '本机记录的画质无效。', false);
+  session.config = api.configuration().then(value => ({ value }), error => ({ error }));
+  if (!await send(session, 'invite', { videoPreset: preset })) close(session, '信令服务当前离线。', false);
 }
 
 function attach(session, iceServers, capture) {
@@ -202,27 +255,35 @@ function attach(session, iceServers, capture) {
     },
     onTrack: stream => {
       if (!current()) return;
+      if (session.stream && session.stream !== stream) stopFrame(session);
       session.stream = stream;
+      updateReady(session);
       render();
     },
     onState: state => {
       if (!current()) return;
       if (state === 'failed' || state === 'closed') return close(session, '媒体通道已断开。');
-      if (state === 'connected' || (state === 'control-open' && !session.mediaDisconnected)) {
-        clearTimeout(session.timeout);
+      if (state === 'connected') {
+        if (session.live && !session.mediaDisconnected) return;
+        setDeadline(session, null);
         clearTimeout(session.mediaTimeout);
+        clearTimeout(session.restartTimer);
         session.live = true;
         session.mediaDisconnected = false;
-        if (selected === session.id) session.bridge?.watch(session.clipboardEnabled === true);
-        session.status = session.control ? '已连接 · 键鼠控制' : '已连接 · 仅观看';
+        updateReady(session);
       }
       if (state === 'control-open') {
         session.bridge?.open();
+        updateReady(session);
         if (session.host && session.files) session.rtc.send({ kind: 'desktop-session.v1', locked: false, fileDirectories: true, fileReturn: true });
       }
       if (state === 'audio-error') notify('系统声音采集未能启动。');
       if (state === 'disconnected') {
+        if (session.mediaDisconnected) return;
         session.mediaDisconnected = true;
+        if (!session.host) session.rtc?.send({ kind: 'release' });
+        stopFrame(session);
+        restartMedia(session);
         if (session.host) api.input({ kind: 'release' });
         else session.bridge?.watch(false);
         session.status = '媒体连接中断，正在等待恢复…';
@@ -248,11 +309,16 @@ function processPacket(session, value) {
   if (sessions.get(session.id) !== session) return;
   switch (value.kind) {
     case 'desktop-video.v1':
-      if (session.host && value.action === 'request' && uuid.test(value.requestID)) session.rtc.quality(value.preset, value.requestID).catch(failed);
+      if (session.host && !session.recovering && value.action === 'request' && uuid.test(value.requestID)) session.rtc.quality(value.preset, value.requestID).catch(failed);
       else if (!session.host && value.action === 'status' && Object.hasOwn(presets, value.preset)) {
         if (value.requestID && session.qualityRequest?.id.toLowerCase() !== String(value.requestID).toLowerCase()) return;
         if (value.failure) notify(value.failure);
-        else session.quality = value.preset;
+        else {
+          session.quality = value.preset;
+          if (value.requestID && value.preset === session.qualityRequest.preset) {
+            localStorage.setItem(session.qualityKey, value.preset);
+          }
+        }
         if (value.requestID) { clearTimeout(session.qualityTimer); session.qualityRequest = null; }
         render();
       }
@@ -268,7 +334,7 @@ function processPacket(session, value) {
         }
         if (value.locked && selected === session.id) release();
         session.locked = value.locked;
-        session.status = value.locked ? '远程设备已锁定 · 仅观看' : session.control ? '已连接 · 键鼠控制' : '已连接 · 仅观看';
+        updateReady(session);
       }
       render();
       return;
@@ -281,6 +347,8 @@ function processPacket(session, value) {
 function close(session, reason = '', tellPeer = true) {
   if (sessions.get(session.id) !== session) return;
   if (tellPeer && online) send(session, 'end').catch(() => {});
+  stopFrame(session);
+  clearTimeout(session.restartTimer);
   session.bridge?.close();
   session.fileTransfer?.close();
   sessions.delete(session.id);
@@ -293,15 +361,18 @@ function close(session, reason = '', tellPeer = true) {
 }
 
 async function presentInvite(message) {
-  const identity = { id: message.id, peer: { id: message.from } };
+  const identity = { id: message.id, peer: { id: message.from }, preset: message.payload?.videoPreset };
   if (!hosting || sharing() || invitation || !online) { await send(identity, 'reject'); return; }
   invitation = identity;
   identity.timer = setTimeout(() => rejectInvite('连接请求已过期。'), 52_000);
   render();
   try {
-    const [peers, displays] = await Promise.all([api.peers(), api.displays()]);
+    const [peers, displays] = await Promise.all([verifiedNames ? [] : api.peers(), api.displays()]);
     if (invitation !== identity || !online) return;
-    const peer = peers.find(device => device.id === identity.peer.id);
+    const peer = verifiedNames
+      ? (typeof message.sender_name === 'string' && message.sender_name && { id: message.from, name: message.sender_name })
+      : peers.find(device => device.id === identity.peer.id);
+    if (identity.preset != null && !Object.hasOwn(presets, identity.preset)) return rejectInvite('不支持请求的画质。');
     if (!peer || !displays.length) return rejectInvite('无法确定同账号设备或共享显示器。');
     identity.peer = peer;
     setText('requester', `${peer.name} 请求查看此 Windows 桌面。`);
@@ -337,10 +408,12 @@ async function acceptInvite() {
   field('accept').disabled = true;
   let capture;
   try {
+    const configTask = api.configuration().then(value => ({ value }), error => ({ error }));
     await api['arm-share'](item.id, field('display').value, { control, audio, clipboard: allowClipboard, files });
     if (invitation !== item) throw new Error('连接请求已结束。');
     capture = await navigator.mediaDevices.getDisplayMedia({ video: { displaySurface: 'monitor' }, audio });
-    const config = await api.configuration();
+    const { value: config, error } = await configTask;
+    if (error) throw error;
     if (invitation !== item || !online) throw new Error('连接请求已结束。');
     const session = { id: item.id, peer: item.peer, host: true, control, audio: capture.getAudioTracks().length > 0,
       files, allowClipboard, status: '正在向对方共享…' };
@@ -348,6 +421,7 @@ async function acceptInvite() {
     prepSession(session);
     try {
       attach(session, config.iceServers, capture);
+      if (item.preset) session.rtc.preset = item.preset;
       if (!await send(session, 'accept', { control, audio: session.audio, files })) throw new Error('无法发送共享确认。');
     } catch (error) { close(session, error.message); throw error; }
     render();
@@ -360,6 +434,7 @@ async function acceptInvite() {
 }
 
 function offline() {
+  ++refreshIndex;
   setOnline(false);
   renderDevices([]);
   if (invitation) dismissInvitation();
@@ -372,6 +447,8 @@ function offline() {
     }
     if (session.recovering) continue;
     session.recovering = true;
+    if (!session.host) stopFrame(session);
+    setDeadline(session, null);
     session.status = '信令连接中断，正在恢复…';
     session.recoveryTimeout = setTimeout(() => close(session, '无法恢复原会话，请重新连接。', false), 60_000);
   }
@@ -379,7 +456,10 @@ function offline() {
 }
 
 async function signal(data) {
+  if (data.type === 'peers_changed' && presence) return refreshDevices();
   if (data.type === 'hello') {
+    verifiedNames = data.payload?.sender_name === true;
+    presence = data.payload?.presence === true;
     setOnline(true);
     resumeSupported = data.payload?.resume === true;
     keepaliveSupported = data.payload?.keepalive === true;
@@ -404,7 +484,7 @@ async function signal(data) {
   if (data.type === 'invite' && uuid.test(data.from)) return presentInvite(data);
   if (data.type === 'end' && invitation?.id === data.id && invitation.peer.id === data.from) return dismissInvitation();
   const session = sessions.get(data.id);
-  if (!session || (data.type !== 'error' && data.type !== 'resumed' && data.from !== session.peer.id)) return;
+  if (!session || (data.type !== 'error' && data.from !== session.peer.id)) return;
   if (data.type === 'end' || data.type === 'reject' || data.type === 'error') {
     return close(session, data.payload?.message || (data.type === 'reject' ? '对方拒绝或当前正忙。' : '远程会话已结束。'), false);
   }
@@ -412,8 +492,10 @@ async function signal(data) {
     session.recovering = false;
     clearTimeout(session.recoveryTimeout);
     session.resume = null;
-    session.status = session.control ? '已连接 · 键鼠控制' : '已连接 · 仅观看';
-    if (selected === session.id) session.bridge?.watch(session.clipboardEnabled === true);
+    if (session.mediaDisconnected) {
+      session.status = '媒体连接中断，正在等待恢复…';
+      restartMedia(session);
+    } else updateReady(session);
     for (const candidate of session.pendingIce?.splice(0) ?? []) await send(session, 'candidate', candidate);
     render();
     return;
@@ -424,9 +506,12 @@ async function signal(data) {
       session.control = data.payload?.control === true;
       session.audio = data.payload?.audio === true;
       session.files = data.payload?.files === true;
+      setDeadline(session, 'negotiate', close);
       session.status = '正在协商画面与控制通道…';
       render();
-      const config = await api.configuration();
+      const { value: config, error } = await session.config;
+      session.config = null;
+      if (error) throw error;
       if (sessions.get(session.id) !== session) return;
       attach(session, config.iceServers);
       await session.rtc.local('offer');
@@ -580,13 +665,13 @@ api.subscribe(({ type, value }) => {
   }
   else if (type === 'error') notify(value);
 });
-setInterval(() => run(refreshDevices), 8500);
+setInterval(() => { if (!presence || Date.now() - lastRefresh >= 60_000) run(refreshDevices); }, 8500);
 setInterval(async () => {
   const session = active();
   if (!session?.rtc) return;
   const report = await session.rtc.diagnostics().catch(() => null);
   if (!report) return;
-  session.diagnostics = [report.relay ? '服务器中继' : '设备直连', report.rtt == null ? '' : `${report.rtt} ms`,
+  session.diagnostics = [report.relay == null ? '媒体路径确认中' : report.relay ? '服务器中继' : '设备直连', report.rtt == null ? '' : `${report.rtt} ms`,
     video.videoWidth && video.videoHeight ? `${video.videoWidth} × ${video.videoHeight}` : ''].filter(Boolean).join(' · ');
   if (active() === session) setText('connection-stats', session.diagnostics);
 }, 1800);
