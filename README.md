@@ -23,7 +23,7 @@
 
 ---
 
-**TaoScreen（涛子远程桌面）** 是一款专注于原生体验与数据自主可控的远程桌面项目。当前已完整实现 **macOS 14+ 原生桌面端**（Apple Silicon / Intel）与 **Go 自托管账号信令服务端**，后续规划覆盖 **iOS / Android 手机端** 与 **Windows 平台**。
+**TaoScreen（涛子远程桌面）** 是一款专注于原生体验与数据自主可控的远程桌面项目。项目包含 **macOS 14+ 原生桌面端**（Apple Silicon / Intel）、**Go 自托管账号信令服务端**、[Android 控制端预览版](android/README.md)和 [Windows 桌面预览版](windows/README.md)。
 
 客户端启动后默认打开 **「免登录直连」**，可以通过 **Tailscale** 或局域网连接。切换到 **「账号直连」** 后，可使用官方服务或自己的信令服务管理同账号设备。
 
@@ -209,8 +209,9 @@ docker compose exec api /server create-user user@example.com
 TaoScreen 计划开源后持续向全平台远程互联演进，当前主要规划如下：
 
 - [x] **macOS 客户端（Apple Silicon / Intel）与 Go 自托管服务端**：完成免登录直连（局域网 / Tailscale）、同账号控制、4K/60fps 实时画质切换、虚拟扩展屏、隐私屏、文件传输、安全解锁与独立双向端口映射。
-- [ ] **移动端支持（iOS / iPadOS 与 Android）**：开发原生 iOS 与 Android 客户端，支持随时随地通过手机或平板查看与操控 Mac / Windows 桌面（适配触控手势、虚拟鼠标与移动端快捷键盘）。
-- [ ] **Windows 平台支持**：推出 Windows 原生客户端，同时支持作为控制端与被控端，打通 macOS、Windows 与移动设备之间的跨平台远程桌面与端口映射互联。
+- [x] **Android 控制端预览版**：通过账号直连查看与控制 Mac，支持触屏、触控板、横竖屏、文字输入和常用快捷键。
+- [ ] **移动端扩展**：Android 免登录直连、系统声音、多显示器与文件传输，以及 iOS / iPadOS 客户端。
+- [ ] **Windows 平台支持**：[Windows 预览版](windows/README.md)已实现账号直连的控制端和被控端。跨设备实机验收、免登录直连、独立端口映射和公开发行见 [Windows 实施计划](docs/windows-roadmap.md)。
 - [ ] **开源发行与社区生态完善**：补充 CI 自动构建与预编译 Release 产物分发、完善多语言文档、开放贡献指南与 Issue / PR 模板。
 
 ---

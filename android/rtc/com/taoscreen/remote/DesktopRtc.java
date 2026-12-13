@@ -55,7 +55,7 @@ final class DesktopRtc implements AutoCloseable {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
-    private final RemoteSurface surface;
+    private final org.webrtc.VideoSink surface;
     private final PeerConnection connection;
     private final DataChannel control;
     private final List<IceCandidate> pendingRemote = new ArrayList<>();
@@ -66,7 +66,7 @@ final class DesktopRtc implements AutoCloseable {
     private boolean settingAnswer;
     private boolean closed;
 
-    DesktopRtc(Engine engine, RemoteSurface surface, List<PeerConnection.IceServer> ice, Listener listener) {
+    DesktopRtc(Engine engine, org.webrtc.VideoSink surface, List<PeerConnection.IceServer> ice, Listener listener) {
         this.surface = surface;
         this.listener = listener;
         PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(ice);
@@ -114,7 +114,7 @@ final class DesktopRtc implements AutoCloseable {
         if (restart) constraints.mandatory.add(new MediaConstraints.KeyValuePair("IceRestart", "true"));
         connection.createOffer(sdpCallback("无法生成桌面连接请求", offer ->
                 connection.setLocalDescription(sdpCallback("无法应用本地连接参数", ignored -> {
-                    listener.signal("offer", TaoApi.json("sdp", offer.description, "iceRestart", restart));
+                    listener.signal("offer", Wire.json("sdp", offer.description, "iceRestart", restart));
                     offered = true;
                     for (IceCandidate value : pendingLocal) sendCandidate(value);
                     pendingLocal.clear();
@@ -145,8 +145,12 @@ final class DesktopRtc implements AutoCloseable {
     }
 
     private void sendCandidate(IceCandidate candidate) {
-        listener.signal("candidate", TaoApi.json("candidate", candidate.sdp, "mid", candidate.sdpMid,
+        listener.signal("candidate", Wire.json("candidate", candidate.sdp, "mid", candidate.sdpMid,
                 "line", candidate.sdpMLineIndex));
+    }
+
+    void statistics(Consumer<org.webrtc.RTCStatsReport> callback) {
+        if (!closed) connection.getStats(report -> post(() -> callback.accept(report)));
     }
 
     boolean isControlOpen() { return !closed && control.state() == DataChannel.State.OPEN; }

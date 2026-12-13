@@ -90,7 +90,8 @@ input[role=switch]:checked::after { transform: translateX(21px); }
 .screen-wrap { position: relative; background: var(--video); flex: 1; min-height: 330px; }
 video { position: absolute; width: 100%; height: 100%; object-fit: contain; touch-action: none; }
 .waiting { position: absolute; top: 50%; width: 100%; transform: translateY(-50%); color: #c4d2df; text-align: center; pointer-events: none; }
-.remote-footer { justify-content: space-between; }
+.remote-footer { justify-content: space-between; flex-wrap: wrap; }
+#connection-stats, #host-status { font-variant-numeric: tabular-nums; }
 .session-tabs { border-bottom: 1px solid var(--line); overflow-x: auto; }
 .session-tabs button { white-space: nowrap; }
 .session-tabs button[aria-current] { color: var(--blue); background: var(--panel); }

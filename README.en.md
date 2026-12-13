@@ -65,7 +65,7 @@ The official build defaults to the official account service. See the [macOS buil
 | [Desktop Downloads and Updates](server/docs/desktop-updates.en.md) | Release manifests, DMGs, and Sparkle |
 | [Security](SECURITY.en.md) | How to report a vulnerability privately |
 
-Mobile and Windows clients are on the roadmap.
+[Android controller preview](android/README.md) and [Windows desktop preview](windows/README.md) are available as source builds. The [Windows roadmap](docs/windows-roadmap.md) tracks device-to-device testing and feature parity.
 
 ## License
 

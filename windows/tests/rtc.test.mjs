@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readiness, setDeadline } from '../src/ui/session.mjs';
-import { DesktopRTC } from '../src/ui/rtc.mjs';
+import { DesktopRTC, formatSpeed } from '../src/ui/rtc.mjs';
 
 class TestChannel {
   constructor(label) { this.label = label; this.readyState = 'connecting'; }
@@ -114,4 +114,45 @@ test('视频轨道和控制通道提前到达时不能跳过首帧，网络恢�
   session.recovering = false;
   session.mediaDisconnected = true;
   assert.equal(readiness(session), 'pending');
+});
+
+test('按选中链路的实际采样间隔计算本机收发速率，切换和断线时清空', async () => {
+  globalThis.RTCPeerConnection = TestPeer;
+  const rtc = new DesktopRTC({ iceServers: [], onState() {} });
+  rtc.pc.connectionState = 'connected';
+  const pair = { id: 'one', type: 'candidate-pair', timestamp: 1000, bytesSent: 10, bytesReceived: 20, currentRoundTripTime: 0.02 };
+  const other = { ...pair, id: 'two', timestamp: 4000, bytesSent: 10000, bytesReceived: 20000 };
+  const transport = { type: 'transport', selectedCandidatePairId: 'one' };
+  const stats = new Map([['transport', transport], ['one', pair], ['two', other]]);
+  rtc.pc.getStats = async () => stats;
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  Object.assign(pair, { timestamp: 2500, bytesSent: 1510, bytesReceived: 3020 });
+  const report = await rtc.diagnostics();
+  assert.equal(report.rtt, 20);
+  assert.deepEqual(report.traffic, { upload: 1000, download: 2000 });
+  pair.timestamp += 1000;
+  assert.deepEqual((await rtc.diagnostics()).traffic, { upload: 0, download: 0 });
+  transport.selectedCandidatePairId = 'two';
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  Object.assign(other, { timestamp: 5000, bytesSent: 0 });
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  other.timestamp += 1000;
+  delete other.bytesReceived;
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  Object.assign(other, { timestamp: 7000, bytesReceived: 21000 });
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  const pending = rtc.diagnostics();
+  rtc.pc.connectionState = 'disconnected';
+  rtc.pc.onconnectionstatechange();
+  assert.equal(await pending, undefined);
+  rtc.pc.connectionState = 'connected';
+  rtc.pc.onconnectionstatechange();
+  other.timestamp += 1000;
+  assert.equal((await rtc.diagnostics()).traffic, null);
+  stats.delete('transport');
+  assert.equal(await rtc.diagnostics(), null);
+  rtc.close();
+  assert.equal(formatSpeed(0), '0 B/s');
+  assert.equal(formatSpeed(1500), '1.5 KB/s');
+  assert.equal(formatSpeed(1250000), '1.25 MB/s');
 });

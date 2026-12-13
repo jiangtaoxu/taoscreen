@@ -4,6 +4,7 @@ plugins {
 android {
     namespace 'com.taoscreen.remote'
     compileSdk 36
+    sourceSets.main.java.srcDir("../rtc")
 
     defaultConfig {
         applicationId 'com.taoscreen.remote'

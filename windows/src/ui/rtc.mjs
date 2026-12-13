@@ -1,6 +1,13 @@
 import { dimensions, maxControlBytes, parseObject, presets, uuid } from '../wire.mjs';
 import { RemoteAudio } from './audio.mjs';
 
+const speedNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+export function formatSpeed(bytesPerSecond) {
+  const [scale, unit] = bytesPerSecond >= 1e9 ? [1e9, 'GB/s'] : bytesPerSecond >= 1e6 ? [1e6, 'MB/s']
+    : bytesPerSecond >= 1e3 ? [1e3, 'KB/s'] : [1, 'B/s'];
+  return speedNumber.format(bytesPerSecond / scale) + ' ' + unit;
+}
+
 export class DesktopRTC {
   constructor({ iceServers, transport, capture, onPacket, onTrack, onState, onFileChannel }) {
     Object.assign(this, { transport, capture, onPacket, onTrack, onState, onFileChannel });
@@ -16,6 +23,7 @@ export class DesktopRTC {
       else if (this.outgoingCandidates.length < 256) this.outgoingCandidates.push(packet);
     };
     this.pc.onconnectionstatechange = () => {
+      this.resetDiagnostics();
       if (!this.closed) this.onState(this.pc.connectionState);
     };
     this.pc.ontrack = ({ track, streams }) => {
@@ -145,23 +153,44 @@ export class DesktopRTC {
     return this.pending;
   }
 
+  resetDiagnostics() {
+    this.diagnosticRequest = null;
+    this.trafficSample = null;
+  }
+
   async diagnostics() {
-    if (this.closed) return null;
-    const stats = await this.pc.getStats();
-    let pair;
-    for (const report of stats.values()) {
-      if (report.type === 'transport' && report.selectedCandidatePairId) pair = stats.get(report.selectedCandidatePairId);
+    if (this.closed || this.pc.connectionState !== 'connected') return null;
+    const request = Symbol();
+    this.diagnosticRequest = request;
+    const stats = await this.pc.getStats().catch(() => null);
+    if (this.closed || request !== this.diagnosticRequest) return;
+    // max-bundle 下画面、声音和数据通道使用同一条选中链路。
+    const transport = stats && [...stats.values()].find(item => item.type === 'transport' && item.selectedCandidatePairId);
+    const pair = transport && stats.get(transport.selectedCandidatePairId);
+    const previous = this.trafficSample;
+    this.trafficSample = null;
+    if (pair?.type !== 'candidate-pair') return null;
+    let traffic = null;
+    const { id, timestamp, bytesSent, bytesReceived } = pair;
+    if (id && Number.isFinite(timestamp) && Number.isSafeInteger(bytesSent) && bytesSent >= 0 &&
+        Number.isSafeInteger(bytesReceived) && bytesReceived >= 0) {
+      this.trafficSample = { id, timestamp, bytesSent, bytesReceived };
+      if (previous?.id === id && timestamp > previous.timestamp &&
+          bytesSent >= previous.bytesSent && bytesReceived >= previous.bytesReceived) {
+        const seconds = (timestamp - previous.timestamp) / 1000;
+        traffic = { upload: (bytesSent - previous.bytesSent) / seconds, download: (bytesReceived - previous.bytesReceived) / seconds };
+      }
     }
-    if (!pair) return null;
     const local = stats.get(pair.localCandidateId);
     const remote = stats.get(pair.remoteCandidateId);
     const relay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-    return { relay: relay || (local?.candidateType && remote?.candidateType ? false : null),
+    return { traffic, relay: relay || (local?.candidateType && remote?.candidateType ? false : null),
       rtt: Number.isFinite(pair.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null };
   }
 
   close() {
     this.closed = true;
+    this.resetDiagnostics();
     this.audio?.close();
     for (const channel of this.channels?.values() ?? []) channel.close();
     this.pc.close();

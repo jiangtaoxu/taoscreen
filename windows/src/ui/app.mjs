@@ -1,6 +1,6 @@
 import { keyboardPacket, presets, uuid, videoPoint } from '../wire.mjs';
 import { readiness, setDeadline } from './session.mjs';
-import { DesktopRTC } from './rtc.mjs';
+import { DesktopRTC, formatSpeed } from './rtc.mjs';
 import { ClipboardBridge, pasteText } from './clipboard.mjs';
 import { DesktopFiles } from './files.mjs';
 
@@ -113,6 +113,8 @@ function select(id) {
   const old = active();
   if (old && old.id !== id) {
     stopFrame(old);
+    old.rtc?.resetDiagnostics();
+    old.diagnostics = '';
     old.rtc?.send({ kind: 'release' });
     old.bridge?.watch(false);
     old.rtc?.audio?.enable(false).catch(() => {});
@@ -168,7 +170,7 @@ function render() {
   hide('host-bar', !host);
   field('hosting').disabled = Boolean(host || invitation);
   if (host) {
-    setText('host-status', `${host.peer.name} · ${host.status}`);
+    setText('host-status', [host.peer.name, host.status, host.diagnostics].filter(Boolean).join(' · '));
     hide('return-file', !host.fileReturn || !canTransfer(host) || host.fileTransfer?.channel.readyState !== 'open');
   }
 }
@@ -281,6 +283,7 @@ function attach(session, iceServers, capture) {
       if (state === 'disconnected') {
         if (session.mediaDisconnected) return;
         session.mediaDisconnected = true;
+        session.diagnostics = '';
         if (!session.host) session.rtc?.send({ kind: 'release' });
         stopFrame(session);
         restartMedia(session);
@@ -666,15 +669,26 @@ api.subscribe(({ type, value }) => {
   else if (type === 'error') notify(value);
 });
 setInterval(() => { if (!presence || Date.now() - lastRefresh >= 60_000) run(refreshDevices); }, 8500);
-setInterval(async () => {
-  const session = active();
-  if (!session?.rtc) return;
-  const report = await session.rtc.diagnostics().catch(() => null);
-  if (!report) return;
-  session.diagnostics = [report.relay == null ? '媒体路径确认中' : report.relay ? '服务器中继' : '设备直连', report.rtt == null ? '' : `${report.rtt} ms`,
-    video.videoWidth && video.videoHeight ? `${video.videoWidth} × ${video.videoHeight}` : ''].filter(Boolean).join(' · ');
-  if (active() === session) setText('connection-stats', session.diagnostics);
-}, 1800);
+async function refreshDiagnostics(session) {
+  if (!session?.rtc || !session.live || session.mediaDisconnected) return;
+  const report = await session.rtc.diagnostics();
+  if (report === undefined || session !== (session.host ? sharing() : active()) || session.mediaDisconnected) return;
+  const traffic = report?.traffic;
+  const speed = traffic ? `↑ ${formatSpeed(traffic.upload)}  ↓ ${formatSpeed(traffic.download)}` : '↑ —  ↓ —';
+  if (session.host) {
+    session.diagnostics = speed;
+    setText('host-status', [session.peer.name, session.status, speed].join(' · '));
+  } else {
+    session.diagnostics = [report?.relay == null ? '媒体路径确认中' : report.relay ? '服务器中继' : '设备直连',
+      report?.rtt == null ? '' : `${report.rtt} ms`, speed,
+      video.videoWidth && video.videoHeight ? `${video.videoWidth} × ${video.videoHeight}` : ''].filter(Boolean).join(' · ');
+    setText('connection-stats', session.diagnostics);
+  }
+}
+setInterval(() => {
+  refreshDiagnostics(active());
+  refreshDiagnostics(sharing());
+}, 1000);
 window.addEventListener('beforeunload', () => {
   for (const session of sessions.values()) close(session);
 });

@@ -69,10 +69,10 @@
       <video id="view" tabindex="0" autoplay playsinline muted aria-label="远程桌面画面"></video>
       <div id="waiting" class="waiting" role="status">等待远端画面…</div>
     </div>
-    <footer class="remote-footer"><span id="connection-stats"></span><span>点击画面捕获输入 · Ctrl+Alt+Esc 释放</span></footer>
+    <footer class="remote-footer"><span id="connection-stats" title="↑ 本机上传，↓ 本机下载。每秒更新本次连接的画面、声音、控制和文件传输速率。"></span><span>点击画面捕获输入 · Ctrl+Alt+Esc 释放</span></footer>
   </section>
   <div id="session-dock" class="session-dock" hidden></div>
-  <div id="host-bar" class="host-bar" hidden><span id="host-status"></span><button id="return-file">发送文件</button><button id="stop-sharing" class="danger">停止共享</button></div>
+  <div id="host-bar" class="host-bar" hidden><span id="host-status" title="↑ 本机上传，↓ 本机下载。每秒更新本次连接的画面、声音、控制和文件传输速率。"></span><button id="return-file">发送文件</button><button id="stop-sharing" class="danger">停止共享</button></div>
   <p id="notice" class="notice" role="status" hidden></p>
   <dialog id="preferences">
     <form id="preferences-form">

@@ -88,6 +88,36 @@ struct DesktopConnectionInfoTests {
         #expect(metrics.loss == nil && metrics.decodeMS == nil)
     }
 
+    @Test func trafficUsesOnlySelectedPairsAndActualElapsedTime() {
+        var meter = DesktopTrafficMeter()
+        var stats: [String: (type: String, values: [String: NSObject])] = [
+            "a": ("transport", ["selectedCandidatePairId": "one" as NSString]),
+            "b": ("transport", ["selectedCandidatePairId": "one" as NSString]),
+            "one": ("candidate-pair", ["bytesSent": NSNumber(value: 100), "bytesReceived": NSNumber(value: 50)]),
+            "two": ("candidate-pair", ["bytesSent": NSNumber(value: 8000), "bytesReceived": NSNumber(value: 7000)])
+        ]
+        #expect(meter.update(stats, at: 1) == nil)
+        stats["one"]?.values = ["bytesSent": NSNumber(value: 1600), "bytesReceived": NSNumber(value: 3050)]
+        stats["two"]?.values["bytesSent"] = NSNumber(value: 9000)
+        #expect(meter.update(stats, at: 2.5) == .init(upload: 1000, download: 2000))
+        #expect(meter.update(stats, at: 3.5) == .init(upload: 0, download: 0))
+        stats["b"]?.values["selectedCandidatePairId"] = "two" as NSString
+        #expect(meter.update(stats, at: 4) == nil)
+        stats["one"]?.values["bytesSent"] = NSNumber(value: 1700)
+        stats["two"]?.values["bytesReceived"] = NSNumber(value: 7300)
+        #expect(meter.update(stats, at: 5) == .init(upload: 100, download: 300))
+        stats["one"]?.values["bytesSent"] = NSNumber(value: 1)
+        #expect(meter.update(stats, at: 6) == nil)
+        #expect(meter.update(stats, at: 6) == nil)
+        stats["two"]?.values.removeValue(forKey: "bytesReceived")
+        #expect(meter.update(stats, at: 7) == nil)
+        stats["two"]?.values["bytesReceived"] = NSNumber(value: 7500)
+        #expect(meter.update(stats, at: 8) == nil)
+        #expect(DesktopTrafficRate.formatted(0) == "0 B/s")
+        #expect(DesktopTrafficRate.formatted(1000) == "1 KB/s")
+        #expect(DesktopTrafficRate.formatted(2_000_000) == "2 MB/s")
+    }
+
     @Test func addressesUseOnlySelectedPairAndKeepEndpointRoles() {
         var statistics: [String: (type: String, values: [String: NSObject])] = [
             "transport": ("transport", ["selectedCandidatePairId": "active" as NSString]),
@@ -122,13 +152,23 @@ struct DesktopConnectionInfoTests {
         #expect(first.connectionAddresses == .init())
         first.receiveConnectionAddresses(addresses, id: firstID)
         #expect(first.connectionAddresses == addresses && second.connectionAddresses == .init())
+        let rate = DesktopTrafficRate(upload: 1000, download: 2000)
+        first.receiveTrafficRate(rate, id: secondID)
+        #expect(first.trafficRate == nil)
+        first.receiveTrafficRate(rate, id: firstID)
+        #expect(first.trafficRate == rate && second.trafficRate == nil)
         first.receiveRTCState(.disconnected, id: firstID)
+        #expect(first.trafficRate == nil)
+        first.receiveTrafficRate(rate, id: firstID)
+        #expect(first.trafficRate == nil)
         #expect(first.connectionAddresses == .init())
         first.receiveConnectionAddresses(addresses, id: firstID)
         #expect(first.connectionAddresses == .init())
         first.receiveRTCState(.connected, id: firstID)
         first.receiveConnectionAddresses(addresses, id: firstID)
+        first.receiveTrafficRate(rate, id: firstID)
         first.disconnect(notify: false)
+        #expect(first.trafficRate == nil)
         #expect(first.connectionAddresses == .init())
         #expect(second.sessionID == secondID)
     }
@@ -190,12 +230,15 @@ struct DesktopConnectionInfoTests {
         }
     }
 
-    @Test @MainActor func realRTCReportsSelectedEndpointAddressesAndClearsThemOnClose() async throws {
+    @Test @MainActor func realRTCReportsAddressesAndTrafficAndClearsThemOnClose() async throws {
         let configuration = DesktopConfiguration(iceServers: [], relayAvailable: false)
         let host = try DesktopRTC(configuration: configuration, host: true, purpose: .ports)
         let viewer = try DesktopRTC(configuration: configuration, host: false, purpose: .ports)
         defer { host.close(); viewer.close() }
         var hostAddresses = DesktopConnectionAddresses(), viewerAddresses = DesktopConnectionAddresses()
+        var hostRate: DesktopTrafficRate?, viewerRate: DesktopTrafficRate?
+        host.onTrafficRate = { hostRate = $0 }
+        viewer.onTrafficRate = { viewerRate = $0 }
         host.onConnectionAddresses = { hostAddresses = $0 }
         viewer.onConnectionAddresses = { viewerAddresses = $0 }
         host.onSignal = { kind, value in if kind == "candidate" { viewer.addCandidate(value) } }
@@ -208,14 +251,25 @@ struct DesktopConnectionInfoTests {
         }
         // 双方独立采样，首轮地址可能分别来自切换前后的 IPv4、IPv6 候选对。
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
-        while !endpointsMatch() && ContinuousClock.now < deadline {
+        while (!endpointsMatch() || hostRate == nil || viewerRate == nil) && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(hostAddresses.local != nil && hostAddresses.remote != nil)
         #expect(viewerAddresses.local != nil && viewerAddresses.remote != nil)
         #expect(hostAddresses.local?.ip == viewerAddresses.remote?.ip)
         #expect(viewerAddresses.local?.ip == hostAddresses.remote?.ip)
+        // 在双方建立采样基线后单向发送，验证本机上传对应对端下载。
+        let payload = Data(repeating: 1, count: 16_384)
+        var uploaded = false, downloaded = false
+        while (!uploaded || !downloaded) && ContinuousClock.now < deadline {
+            _ = host.sendPortData(payload)
+            try await Task.sleep(for: .milliseconds(200))
+            if let hostRate, hostRate.upload > 1000 { uploaded = true }
+            if let viewerRate, viewerRate.download > 1000 { downloaded = true }
+        }
+        #expect(uploaded && downloaded)
         host.close(); viewer.close()
+        #expect(hostRate == nil && viewerRate == nil)
         #expect(hostAddresses == .init() && viewerAddresses == .init())
     }
 
@@ -226,6 +280,7 @@ struct DesktopConnectionInfoTests {
         let viewer = center.prepareViewer(for: .init(id: UUID(), name: "Mac Studio"))
         viewer.receiveRTCState(.connected, id: try #require(viewer.sessionID))
         viewer.receiveConnectionAddresses(.init(local: .init(ip: "192.0.2.10", relayed: false), remote: .init(ip: "2001:db8:1234:5678:abcd:ef01:2345:6789", relayed: false)), id: try #require(viewer.sessionID))
+        viewer.receiveTrafficRate(.init(upload: 24_500, download: 1_250_000), id: try #require(viewer.sessionID))
         viewer.receiveVideoSettings(.init(action: .status, preset: .ultra, width: 3840, height: 2160))
         if let directory = ProcessInfo.processInfo.environment["TAOSCREEN_CONNECTION_PANEL_PREVIEW"] {
             let output = URL(fileURLWithPath: directory)

@@ -146,6 +146,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
     @Published private(set) var unattendedSession = false
     var restrictedDirectSession: Bool { isDirect && unattendedSession }
     @Published private(set) var remoteScreenLocked = false
+    @Published private(set) var trafficRate: DesktopTrafficRate?
     @Published private(set) var latencyMilliseconds: Double?
     @Published private(set) var connectionAddresses = DesktopConnectionAddresses()
     @Published private(set) var remoteSecurity = DesktopRemoteSecurityViewer()
@@ -1150,6 +1151,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
                 self.adaptQuality()
             }
         }
+        rtc.onTrafficRate = { [weak self] rate in self?.receiveTrafficRate(rate, id: id) }
         rtc.onConnectionAddresses = { [weak self] value in self?.receiveConnectionAddresses(value, id: id) }
         rtc.onRoute = { [weak self] route in
             guard let self, self.sessionID == id else { return }
@@ -1160,6 +1162,11 @@ final class DesktopCenter: ObservableObject, Identifiable {
         rtc.onState = { [weak self] state in
             self?.receiveRTCState(state, id: id)
         }
+    }
+
+    func receiveTrafficRate(_ rate: DesktopTrafficRate?, id: UUID) {
+        guard sessionID == id else { return }
+        trafficRate = connected ? rate : nil
     }
 
     func receiveConnectionAddresses(_ value: DesktopConnectionAddresses, id: UUID) {
@@ -1251,7 +1258,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
             mediaPath = nil
             scheduleRestart(id)
             if isHost { refreshFileReturn() }
-            connectionAddresses = DesktopConnectionAddresses(); latencyMilliseconds = nil
+            connectionAddresses = DesktopConnectionAddresses(); latencyMilliseconds = nil; trafficRate = nil
             self.clipboard?.refresh()
             self.disconnectTimeout?.cancel()
             self.disconnectTimeout = Task { [weak self] in
@@ -1871,7 +1878,7 @@ final class DesktopCenter: ObservableObject, Identifiable {
         configurationTask?.cancel(); configurationTask = nil
         restartTask?.cancel(); restartTask = nil; restartSent = false
         resetFrame(); controlReady = false; mediaPath = nil
-        videoMetrics = DesktopVideoMetrics(); latencyHistory.removeAll()
+        videoMetrics = DesktopVideoMetrics(); latencyHistory.removeAll(); trafficRate = nil
         let disconnectedPeer = peer
         if let reason { DesktopSessionLog.record("disconnect reason=\(reason)") }
         signalRecoveryTask?.cancel(); signalRecoveryTask = nil

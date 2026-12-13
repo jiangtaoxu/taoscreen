@@ -121,6 +121,59 @@ struct DesktopUnattendedSettings: Codable, Equatable {
     private static func key(_ accountID: String) -> String { "taoscreen.desktop.unattended.\(accountID)" }
 }
 
+struct DesktopTrafficRate: Equatable {
+    let upload: Double
+    let download: Double
+
+    static func formatted(_ bytesPerSecond: Double) -> String {
+        let (scale, unit): (Double, String)
+        switch bytesPerSecond {
+        case 1_000_000_000...: (scale, unit) = (1_000_000_000, "GB/s")
+        case 1_000_000...: (scale, unit) = (1_000_000, "MB/s")
+        case 1_000...: (scale, unit) = (1_000, "KB/s")
+        default: (scale, unit) = (1, "B/s")
+        }
+        return (bytesPerSecond / scale).formatted(.number.precision(.fractionLength(0...2))) + " " + unit
+    }
+}
+
+/// 仅统计当前选中的 ICE 链路。同一链路上的媒体与数据通道已包含在收发计数中。
+struct DesktopTrafficMeter {
+    private struct Counters {
+        let sent: UInt64
+        let received: UInt64
+    }
+    private var previous: (time: TimeInterval, pairs: [String: Counters])?
+
+    mutating func update(_ statistics: [String: (type: String, values: [String: NSObject])],
+                         at time: TimeInterval) -> DesktopTrafficRate? {
+        let ids = Set(statistics.values.filter { $0.type == "transport" }
+            .compactMap { $0.values["selectedCandidatePairId"] as? String })
+        var pairs: [String: Counters] = [:]
+        for id in ids {
+            guard let pair = statistics[id], pair.type == "candidate-pair",
+                  let sent = pair.values["bytesSent"] as? UInt64,
+                  let received = pair.values["bytesReceived"] as? UInt64 else {
+                previous = nil
+                return nil
+            }
+            pairs[id] = Counters(sent: sent, received: received)
+        }
+        defer { previous = (time, pairs) }
+        guard !pairs.isEmpty, let previous, previous.pairs.keys == pairs.keys,
+              time > previous.time else { return nil }
+        var sent = 0.0, received = 0.0
+        for (id, current) in pairs {
+            guard let last = previous.pairs[id], current.sent >= last.sent,
+                  current.received >= last.received else { return nil }
+            sent += Double(current.sent - last.sent)
+            received += Double(current.received - last.received)
+        }
+        let seconds = time - previous.time
+        return DesktopTrafficRate(upload: sent / seconds, download: received / seconds)
+    }
+}
+
 enum DesktopLatency {
     /// 只读取当前 transport 选中的 ICE pair，避免显示已弃用链路的延迟。
     static func milliseconds(statistics: [String: (type: String, values: [String: NSObject])]) -> Double? {

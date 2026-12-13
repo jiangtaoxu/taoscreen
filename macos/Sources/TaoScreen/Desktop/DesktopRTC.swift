@@ -93,6 +93,7 @@ final class DesktopRTC: NSObject {
     var onState: ((RTCPeerConnectionState) -> Void)?
     var onRoute: ((String) -> Void)?
     var onVideoSample: ((DesktopVideoSample?) -> Void)?
+    var onTrafficRate: ((DesktopTrafficRate?) -> Void)?
     var onLatency: ((Double?) -> Void)?
     var onConnectionAddresses: ((DesktopConnectionAddresses) -> Void)?
     var onSecurity: ((DesktopRemoteSecurityMessage) -> Void)?
@@ -353,18 +354,28 @@ final class DesktopRTC: NSObject {
         stopStatistics()
         let token = statisticsGeneration
         statisticsTask = Task { [weak self] in
+            var trafficMeter = DesktopTrafficMeter()
+            var refreshDetails = true
             while !Task.isCancelled {
                 guard let self, !self.closed, self.statisticsGeneration == token else { return }
-                self.connection.statistics { [weak self] report in
-                    Task { @MainActor in
-                        guard let self, !self.closed, self.statisticsGeneration == token else { return }
-                        let statistics = report.statistics.mapValues { ($0.type, $0.values) }
-                        self.onLatency?(DesktopLatency.milliseconds(statistics: statistics))
-                        self.onVideoSample?(DesktopVideoSample.read(statistics))
-                        self.onConnectionAddresses?(DesktopConnectionAddresses.selected(statistics: statistics))
-                    }
+                let report = await self.connection.statistics()
+                guard !self.closed, self.statisticsGeneration == token else { return }
+                let statistics = report.statistics.mapValues { ($0.type, $0.values) }
+                if let onTrafficRate = self.onTrafficRate {
+                    onTrafficRate(trafficMeter.update(statistics, at: report.timestamp_us / 1_000_000))
                 }
-                try? await Task.sleep(for: .seconds(2))
+                if refreshDetails {
+                    self.onLatency?(DesktopLatency.milliseconds(statistics: statistics))
+                    self.onVideoSample?(DesktopVideoSample.read(statistics))
+                    self.onConnectionAddresses?(DesktopConnectionAddresses.selected(statistics: statistics))
+                }
+                // 保持视频自适应、延迟和地址的 2 秒采样周期。
+                if self.onTrafficRate != nil {
+                    refreshDetails.toggle()
+                    try? await Task.sleep(for: .seconds(1))
+                } else {
+                    try? await Task.sleep(for: .seconds(2))
+                }
             }
         }
     }
@@ -372,6 +383,7 @@ final class DesktopRTC: NSObject {
     private func stopStatistics() {
         statisticsTask?.cancel(); statisticsTask = nil
         statisticsGeneration = UUID()
+        onTrafficRate?(nil)
         onLatency?(nil)
         onVideoSample?(nil)
         onConnectionAddresses?(DesktopConnectionAddresses())

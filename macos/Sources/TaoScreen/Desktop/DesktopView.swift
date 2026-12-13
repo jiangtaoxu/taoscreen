@@ -1093,13 +1093,22 @@ struct DesktopConnectionInfo: View {
         guard let value else { return "—" }
         return "\(value.formatted(.number.precision(.fractionLength(0...2)))) \(unit)"
     }
+    private func traffic(_ bytesPerSecond: Double?) -> String {
+        guard let bytesPerSecond else { return "—" }
+        let speed = DesktopTrafficRate.formatted(bytesPerSecond)
+        let mbps = bytesPerSecond * 8 / 1_000_000
+        return mbps >= 0.01 ? speed + " · " + metric(mbps, unit: "Mbps") : speed
+    }
+
     @ViewBuilder private var metrics: some View {
+        row(L10n.text("↑ 本机上传"), traffic(center.trafficRate?.upload))
+        row(L10n.text("↓ 本机下载"), traffic(center.trafficRate?.download))
         let data = center.videoMetrics
         if let sample = data.sample {
             if let w = sample.width, let h = sample.height {
                 row(L10n.text("接收画面"), "\(Int(w)) × \(Int(h)) · \(metric(sample.fps, unit: "fps"))")
             }
-            row(L10n.text("接收码率"), metric(data.mbps, unit: "Mbps"))
+            row(L10n.text("视频接收码率"), metric(data.mbps, unit: "Mbps"))
             if let rate = sample.availableBps {
                 row(L10n.text("可用带宽估计"), metric(rate / 1_000_000, unit: "Mbps"))
             }
@@ -1157,7 +1166,7 @@ struct DesktopConnectionInfo: View {
                         row(L10n.text("控制权限"), center.controlAllowed ? (center.viewerControlEnabled && center.connectionStage == nil ? L10n.text("允许控制") : L10n.text("已暂停控制")) : L10n.text("仅观看"))
                         row(L10n.text("系统声音"), center.audioAllowed ? (center.muted ? L10n.text("已静音") : L10n.text("已开启")) : L10n.text("未共享"))
                     }
-                    Text(L10n.text("连接地址与延迟每 2 秒刷新；中继时显示中继节点 IP。"))
+                    Text(L10n.text("上传和下载每秒刷新，包含本次连接的画面、声音、控制和文件传输。地址和延迟每 2 秒刷新，中继时显示中继节点 IP。"))
                         .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
                 }
             }
@@ -1243,6 +1252,11 @@ struct DesktopGlobalStatus: View {
                     Label(L10n.text("正在向 \(peer.name) 共享\(center.sharedScreenName) · \(center.controlAllowed ? L10n.text("允许控制") : L10n.text("仅观看"))"), systemImage: "record.circle")
                         .foregroundStyle(.red)
                     Spacer()
+                    if let rate = center.trafficRate {
+                        Text("↑ \(DesktopTrafficRate.formatted(rate.upload))  ↓ \(DesktopTrafficRate.formatted(rate.download))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .fixedSize().help(L10n.text("本次共享的上传和下载速率"))
+                    }
                     DesktopLatencyLabel(center: center)
                     Button(L10n.text("停止共享"), role: .destructive) { center.disconnect() }
                 }.padding(10).background(.red.opacity(0.10))

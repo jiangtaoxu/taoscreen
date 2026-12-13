@@ -200,15 +200,7 @@ final class TaoApi {
         return builder;
     }
 
-    static JSONObject json(Object... entries) {
-        JSONObject value = new JSONObject();
-        try {
-            for (int i = 0; i < entries.length; i += 2) value.put((String) entries[i], entries[i + 1]);
-        } catch (JSONException exception) {
-            throw new IllegalArgumentException(exception);
-        }
-        return value;
-    }
+    static JSONObject json(Object... entries) { return Wire.json(entries); }
 
     private static String deviceName() { return "Android · " + Build.MODEL; }
     private static String secret() {
