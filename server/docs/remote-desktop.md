@@ -20,6 +20,12 @@
 - `GET /v1/desktop/peers`：`{"peers":[{"id":"设备 UUID","name":"设备名称","can_host":true}]}`，只返回同账号、已登录且桌面信令在线的其他设备。发起连接时筛选 `can_host=true`，收到邀请时可通过完整列表核对发起者名称。
 - `GET /v1/desktop/signal`：WebSocket，同一账号设备同时一条，重复连接 HTTP 409。每 25 秒心跳，在线租约 70 秒；收到 Pong 才延长租约。使用查询参数 `role=viewer` 声明仅作为控制端，其在线记录的 `can_host` 为 `false`。向该设备发出邀请会收到 `viewer_only`。
 
+客户端可在桌面信令 URL 上加 `presence=1`。`hello.payload.presence=true` 表示订阅成功。同账号的其他桌面设备上下线时，服务端向订阅者发送 `{"type":"peers_changed"}`，客户端重新读取设备列表。通知不携带授权，不能据此认定设备可连接。
+
+`hello.payload.sender_name=true` 表示服务端会从当前账号的设备表查询邀请方名称并写入邀请顶层的 `sender_name`。服务端丢弃客户端填入的同名字段。旧版服务未声明此能力时，仍通过认证设备列表核对邀请方。
+
+`invite.payload.videoPreset` 可指定初始画质 `economy/standard/smooth/high/ultra`。连接恢复时只允许原控制端在已授权的会话中发送带有 `iceRestart=true` 的新 offer。恢复信令仍须先完成原会话验证。
+
 消息格式为 `{"type":"invite","id":"会话 UUID","to":"设备 UUID","payload":{}}`。服务端覆盖 `from` 为鉴权设备，并规范化 UUID。不得以客户端自报身份替代账号/会话归属。
 
 依次为 `invite` → `accept/reject` → `offer` → `answer` → `candidate` → `end`。接受前不得交换 SDP/ICE；会话只能发往记录中的双方，不能中途改投第三台设备。`accept.payload` 可带 `control`、`audio`、`files`，授权最终由被控端决定。

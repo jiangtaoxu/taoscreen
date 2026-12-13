@@ -443,6 +443,12 @@
         "summary": "WebSocket 桌面信令",
         "parameters": [
           {
+            "name": "presence",
+            "in": "query",
+            "description": "订阅同账号的设备列表变更通知 peers_changed",
+            "schema": { "type": "string", "enum": ["1"] }
+          },
+          {
             "name": "role",
             "in": "query",
             "description": "声明仅作为控制端",

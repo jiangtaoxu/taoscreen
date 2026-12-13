@@ -12,6 +12,10 @@ Sign-in returns `user_id`, `device_id`, `session_id`, `access_token`, `refresh_t
 
 ## Desktop signaling
 
+Use `presence=1` to subscribe to device changes. When `hello.payload.presence` is true, refresh the authenticated list on `peers_changed`. This event grants no access. When `hello.payload.sender_name` is true, the server sets each invitation's top-level `sender_name` from the signed-in device record and discards any supplied name. Older servers require a caller lookup in the account device list.
+
+The optional `invite.payload.videoPreset` selects the initial quality (`economy/standard/smooth/high/ultra`). Only the original viewer can send another offer with `iceRestart=true` within the authorized session. If signaling was lost, verify the original session before renegotiating.
+
 - `GET /v1/desktop/config` returns ICE URLs, relay availability, expiry, and temporary TURN credentials where configured.
 - `GET /v1/desktop/peers` lists other devices on the same account with active desktop signaling. Use `can_host` to select invitation targets and the full list to resolve the name of an authenticated caller.
 - `GET /v1/desktop/signal` is a WebSocket with one active desktop connection per device. A duplicate returns HTTP 409. The heartbeat is 25 seconds. A Pong extends the 70-second online lease. The optional `role=viewer` query parameter marks the connection as controller-only and sets `can_host=false`. Invitations to that device return `viewer_only`.

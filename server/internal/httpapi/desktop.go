@@ -21,11 +21,12 @@ import (
 
 // 桌面信令只中转同账户双方的协商消息。画面和输入使用 WebRTC，不进入此接口。
 type desktopMessage struct {
-	Type    string          `json:"type"`
-	ID      string          `json:"id,omitempty"`
-	To      string          `json:"to,omitempty"`
-	From    string          `json:"from,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	SenderName string          `json:"sender_name,omitempty"`
+	Type       string          `json:"type"`
+	ID         string          `json:"id,omitempty"`
+	To         string          `json:"to,omitempty"`
+	From       string          `json:"from,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
 }
 type desktopSession struct {
 	Viewer        string `json:"viewer"`
@@ -111,6 +112,7 @@ func (s *Server) peersForPurpose(w http.ResponseWriter, r *http.Request, purpose
 	}
 	defer rows.Close()
 	peers := []map[string]any{}
+	var keys []string
 	for rows.Next() {
 		var id, name string
 		if err = rows.Scan(&id, &name); err != nil {
@@ -119,21 +121,29 @@ func (s *Server) peersForPurpose(w http.ResponseWriter, r *http.Request, purpose
 		if id == me.Device {
 			continue
 		}
-		online, canHost, e := s.peerPresence(r.Context(), purpose, me.User, id)
-		if e != nil {
-			return e
-		}
-		if online {
-			peer := map[string]any{"id": id, "name": name}
-			if purpose == "desktop" {
-				// 被控端仍需从同账号设备中查询邀请发起方的名称。
-				peer["can_host"] = canHost
-			}
-			peers = append(peers, peer)
-		}
+		keys = append(keys, peerOnline(purpose, me.User, id))
+		peers = append(peers, map[string]any{"id": id, "name": name})
 	}
 	if err = rows.Err(); err != nil {
 		return err
+	}
+	if len(keys) > 0 {
+		leases, err := s.Redis.MGet(r.Context(), keys...).Result()
+		if err != nil {
+			return err
+		}
+		active := peers[:0]
+		for i, value := range leases {
+			lease, ok := value.(string)
+			if !ok || lease == "" {
+				continue
+			}
+			if purpose == "desktop" {
+				peers[i]["can_host"] = !strings.HasPrefix(lease, viewerLeasePrefix)
+			}
+			active = append(active, peers[i])
+		}
+		peers = active
 	}
 	return jsonReply(w, 200, map[string]any{"peers": peers})
 }
@@ -196,6 +206,7 @@ func (s *Server) routePeerSession(ctx context.Context, me identity, m desktopMes
 		return invalid("目标设备无效")
 	}
 	m.ID, m.To = id.String(), target.String()
+	m.SenderName = "" // 不转发发送端自行声明的设备名称。
 	if m.To == me.Device || len(m.Payload) > 60*1024 {
 		return invalid("目标设备或信令无效")
 	}
@@ -210,6 +221,11 @@ func (s *Server) routePeerSession(ctx context.Context, me identity, m desktopMes
 		}
 		if !canHost {
 			return problem(409, "viewer_only", "对方设备仅支持发起远程连接")
+		}
+		if purpose == "desktop" {
+			if err := s.DB.QueryRow(ctx, "SELECT name FROM devices WHERE user_id=$1 AND id=$2", me.User, me.Device).Scan(&m.SenderName); err != nil {
+				return err
+			}
 		}
 		raw, _ := json.Marshal(desktopSession{Viewer: me.Device, Host: m.To, ViewerSession: me.Session})
 		ok, e := s.Redis.SetNX(ctx, key, raw, 60*time.Second).Result()
@@ -373,15 +389,27 @@ func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose stri
 		w.Header().Set("Retry-After", "2")
 		return problem(409, "already_connected", "此设备已有同用途连接，请等待旧连接释放或关闭重复实例")
 	}
+	presence := "taoscreen:desktop:presence:" + me.User
+	subscribed := purpose == "desktop" && r.URL.Query().Get("presence") == "1"
+	announced := false
 	defer func() {
 		cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
 		defer done()
-		s.Redis.Eval(cleanup, `if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end; return 0`, []string{key}, lease)
+		removed, err := s.Redis.Eval(cleanup, `if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end; return 0`, []string{key}, lease).Int()
+		if announced && err == nil && removed == 1 {
+			s.Redis.Publish(cleanup, presence, me.Device)
+		}
 	}()
-	sub := s.Redis.Subscribe(ctx, "taoscreen:"+purpose+":signal:"+me.User+":"+me.Device)
+	channels := []string{peerChannel(purpose, me.User, me.Device)}
+	if subscribed {
+		channels = append(channels, presence)
+	}
+	sub := s.Redis.Subscribe(ctx, channels...)
 	defer sub.Close()
-	if _, err = sub.Receive(ctx); err != nil {
-		return err
+	for range channels {
+		if _, err = sub.Receive(ctx); err != nil {
+			return err
+		}
 	}
 
 	rc := http.NewResponseController(w)
@@ -427,12 +455,16 @@ func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose stri
 	}
 	hello := desktopMessage{Type: "hello", From: me.Device}
 	if purpose == "desktop" {
-		hello.Payload = json.RawMessage(`{"resume":true,"keepalive":true}`)
+		hello.Payload, _ = json.Marshal(map[string]bool{"resume": true, "keepalive": true, "presence": subscribed, "sender_name": true})
 	} else if purpose == "ports" {
 		hello.Payload = json.RawMessage(`{"resume":true,"keepalive":true,"independent":true}`)
 	}
 	if write(hello) != nil {
 		return nil
+	}
+	if purpose == "desktop" {
+		announced = true
+		s.Redis.Publish(ctx, presence, me.Device)
 	}
 	input := make(chan desktopMessage, 16)
 	readErrors := make(chan error, 1)
@@ -492,6 +524,12 @@ func (s *Server) peerSignal(w http.ResponseWriter, r *http.Request, purpose stri
 			}
 			if !active() {
 				return nil
+			}
+			if subscribed && message.Channel == presence {
+				if message.Payload != me.Device && write(desktopMessage{Type: "peers_changed"}) != nil {
+					return nil
+				}
+				continue
 			}
 			var m desktopMessage
 			if json.Unmarshal([]byte(message.Payload), &m) == nil && m.To == me.Device {

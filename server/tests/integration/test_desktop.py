@@ -32,6 +32,18 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(sock.wait("hello")["from"], account["device"])
         return sock
 
+    def test_presence_and_verified_invitation_name(self):
+        host = self.connect(self.b, "/v1/desktop/signal?presence=1")
+        viewer = self.connect(self.a, "/v1/desktop/signal?role=viewer")
+        self.assertEqual(host.wait("peers_changed")["type"], "peers_changed")
+        viewer._send(1, json.dumps({"type": "invite", "id": uid(), "to": self.b["device"],
+                                    "sender_name": "伪造名称", "payload": {"videoPreset": "standard"}}).encode())
+        invite = host.wait("invite")
+        self.assertEqual(invite["sender_name"], "桌面集成测试")
+        self.assertEqual(invite["payload"]["videoPreset"], "standard")
+        viewer.close()
+        self.assertEqual(host.wait("peers_changed")["type"], "peers_changed")
+
     def test_controller_only_role_is_discoverable_and_cannot_receive_invitations(self):
         viewer = self.connect(self.a, "/v1/desktop/signal?role=viewer")
         host = self.connect(self.b)
